@@ -71,7 +71,7 @@ network_g:
 
 # path
 path:
-  pretrain_network_g: experiments\pretrained_models\weight_final_x2.pth
+  pretrain_network_g: experiments/pretrained_models/weight_final_x2.pth
   strict_load_g: True
   param_key_g: params_ema
 
