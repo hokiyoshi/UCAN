@@ -34,8 +34,8 @@
 ## 📑 Contents
 
 - [News](#-news)
-- [Setup](#️-setup)
-- [Datasets](#️-datasets)
+- [Setup](#-setup)
+- [Datasets](#-datasets)
 - [Models](#-models)
 - [Training](#-training)
 - [Testing](#-testing)
@@ -136,7 +136,7 @@ Time and peak GPU memory of one forward pass for a 1280x720 output, on an NVIDIA
 | UCAN-L | `true` | 718 | 4019 | 317 | 1868 | 179 | 1103 |
 | UCAN-L | `triton` | 485 | 2691 | 226 | 1240 | 121 | 661 |
 
-The fast modes keep the benchmark scores. On the five test sets, PSNR changes by at most 0.0001 dB and SSIM is the same to four decimals (measured for `true` with UCAN at x4 and UCAN-L at x3 and x4, and for `triton` with UCAN-L at x4). Training always uses the default path.
+The fast modes keep the benchmark scores. For both models at x2, x3 and x4 on the five test sets, SSIM is the same to four decimals and PSNR differs from the default path by at most 0.0006 dB; two runs of the default path differ from each other by up to 0.0004 dB. Training always uses the default path.
 
 ## 📚 Results
 
