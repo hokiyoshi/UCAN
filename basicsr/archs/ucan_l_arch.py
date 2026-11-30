@@ -5,8 +5,8 @@ import torch.utils.checkpoint
 from einops import rearrange
 from timm.layers import to_2tuple, trunc_normal_
 
-from basicsr.archs.ucan_arch import (ESA, LKSA, SGFN, HybridBlock, MBConv, PatchEmbed, PatchUnEmbed, Upsample,
-                                     UpsampleOneStep, WindowsAttention)
+from basicsr.archs.ucan_arch import (ESA, LKSA, SGFN, FastInference, HybridBlock, MBConv, PatchEmbed, PatchUnEmbed,
+                                     Upsample, UpsampleOneStep, WindowsAttention)
 from basicsr.utils.registry import ARCH_REGISTRY
 
 
@@ -269,7 +269,7 @@ class ResidualGroup(nn.Module):
 
 
 @ARCH_REGISTRY.register()
-class UCAN_L(nn.Module):
+class UCAN_L(FastInference, nn.Module):
     r""" UCAN-L: the large variant of UCAN.
 
     Compared with UCAN it uses six residual groups of three HybridBlocks instead of four groups of
@@ -295,6 +295,7 @@ class UCAN_L(nn.Module):
            img_range (float): Image range. 1. or 255.
            upsampler (str): Reconstruction module. 'pixelshuffle' / 'pixelshuffledirect' / None
            resi_connection (str): Convolutional block before residual connection. '1conv' / '3conv'
+           fast (bool | str): Faster inference, False / True / 'triton'. See FastInference. Default: False
        """
 
     # (group that computes attention maps, group that reuses them).
@@ -321,6 +322,7 @@ class UCAN_L(nn.Module):
                  img_range=1.,
                  upsampler='pixelshuffledirect',
                  resi_connection='1conv',
+                 fast=False,
                  **kwargs):
         super(UCAN_L, self).__init__()
         num_in_ch = in_chans
@@ -418,6 +420,7 @@ class UCAN_L(nn.Module):
             self.conv_last = nn.Conv2d(embed_dim, num_out_ch, 3, 1, 1)
 
         self.apply(self._init_weights)
+        self.set_fast(fast)
 
     def _init_weights(self, m):
         if isinstance(m, nn.Linear):
@@ -443,7 +446,7 @@ class UCAN_L(nn.Module):
 
         return x
 
-    def forward(self, x):
+    def _forward(self, x):
         # padding
         _, _, h, w = x.size()
         mod_pad_h = (self.window_size - h % self.window_size) % self.window_size

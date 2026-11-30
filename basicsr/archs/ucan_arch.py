@@ -8,6 +8,7 @@ from einops import rearrange
 from timm.layers import DropPath, to_2tuple, trunc_normal_
 from torch.nn.attention import SDPBackend
 
+from basicsr.utils import get_root_logger
 from basicsr.utils.registry import ARCH_REGISTRY
 
 
@@ -197,7 +198,8 @@ class FourierEmbedding(RotaryEmbedding):
 
         return _param
 
-    def apply_rotary_pos_embed(self, pos_sin, pos_cos, t):
+    def fourier_tables(self, pos_sin, pos_cos):
+        """Mix the rotary sin/cos tables with the learned Fourier coefficients."""
         # Fourier mix, l1-normalised along input_dim
         fourier_sin = torch.einsum(
             "bhtD, hDd -> bhtd",
@@ -224,10 +226,27 @@ class FourierEmbedding(RotaryEmbedding):
             value=1,
         )
 
-        # duplicate to the full head_dim and rotate
+        # duplicate to the full head_dim
         fourier_sin = torch.cat((fourier_sin, fourier_sin), dim=-1)
         fourier_cos = torch.cat((fourier_cos, fourier_cos), dim=-1)
+        return fourier_sin, fourier_cos
+
+    def apply_rotary_pos_embed(self, pos_sin, pos_cos, t):
+        fourier_sin, fourier_cos = self.fourier_tables(pos_sin, pos_cos)
         return super().apply_rotary_pos_emb(fourier_sin, fourier_cos, t)
+
+    def forward_pair(self, q, k, all_len):
+        """``forward(q, all_len)`` and ``forward(k, all_len)`` with the tables built once. Same values."""
+        with torch.autocast(q.device.type, enabled=False):
+            x_len = q.shape[-2]
+            pos_sin, pos_cos = self.get_rotary_embedding(all_len)
+            pos_sin, pos_cos = pos_sin.type_as(q), pos_cos.type_as(q)
+            fourier_sin, fourier_cos = self.fourier_tables(
+                pos_sin[..., all_len - x_len:all_len, :],
+                pos_cos[..., all_len - x_len:all_len, :],
+            )
+            return (self.apply_rotary_pos_emb(fourier_sin, fourier_cos, q),
+                    self.apply_rotary_pos_emb(fourier_sin, fourier_cos, k))
 
 
 # ------------------------------------------- Convolutional modules -------------------------------------------
@@ -576,6 +595,8 @@ class SDFL(nn.Module):
         qkv_bias (bool, optional): If True, add a learnable bias to query, key, value. Default: True
     """
 
+    fast = False  # fast inference path, switched by FastInference.set_fast
+
     def __init__(self, dim, input_resolution, num_heads,
                  attn_drop=0., qkv_bias=True, proj_drop=0., **kwargs):
         super().__init__()
@@ -619,8 +640,11 @@ class SDFL(nn.Module):
         q = self.ln_q(q)
         k = self.ln_k(k)
 
-        q_fope = self.pos_emb(q, n)
-        k_fope = self.pos_emb(k, n)
+        if self.fast and not self.training:
+            q_fope, k_fope = self.pos_emb.forward_pair(q, k, n)
+        else:
+            q_fope = self.pos_emb(q, n)
+            k_fope = self.pos_emb(k, n)
 
         z = 1.0 / (q @ k.mean(dim=-2, keepdim=True).transpose(-2, -1) + self.eps)
         kv = (k_fope.transpose(-2, -1) * (n ** -0.5)) @ (v * (n ** -0.5))
@@ -673,6 +697,8 @@ class DFRL(nn.Module):
         qkv_bias (bool, optional): Unused (the value projection always has a bias). Default: True
     """
 
+    fast = False  # fast inference path, switched by FastInference.set_fast
+
     def __init__(self, dim, input_resolution, num_heads, attn_drop=0., qkv_bias=True, proj_drop=0., **kwargs):
         super().__init__()
         self.dim = dim
@@ -717,8 +743,11 @@ class DFRL(nn.Module):
         q = self.ln_q(q)
         k = self.ln_k(k)
 
-        q_fope = self.pos_emb(q, n)
-        k_fope = self.pos_emb(k, n)
+        if self.fast and not self.training:
+            q_fope, k_fope = self.pos_emb.forward_pair(q, k, n)
+        else:
+            q_fope = self.pos_emb(q, n)
+            k_fope = self.pos_emb(k, n)
 
         z = 1.0 / (q @ k.mean(dim=-2, keepdim=True).transpose(-2, -1) + self.eps)
         kv = (k_fope.transpose(-2, -1) * (n ** -0.5)) @ (v * (n ** -0.5))
@@ -778,6 +807,8 @@ class WindowsAttention(nn.Module):
         flash (bool, optional): If True, use F.scaled_dot_product_attention. Default: False
     """
 
+    fast = False  # fast inference path, switched by FastInference.set_fast
+
     def __init__(self, dim, window_size, num_heads, attn_drop=0., proj_drop=0., qkv_bias=True, flash=False):
         super().__init__()
         self.dim = dim
@@ -821,8 +852,14 @@ class WindowsAttention(nn.Module):
 
         attn = None
         if self.flash:
-            with torch.nn.attention.sdpa_kernel([SDPBackend.MATH, SDPBackend.FLASH_ATTENTION]):
-                x = F.scaled_dot_product_attention(q,k,v,relative_position_bias, dropout_p=self.attn_drop_value)
+            if self.fast and not self.training:
+                # PyTorch's fused kernels only take the bias as a contiguous tensor
+                backends = FAST_SDP_BACKENDS
+                relative_position_bias = relative_position_bias.contiguous()
+            else:
+                backends = [SDPBackend.MATH, SDPBackend.FLASH_ATTENTION]
+            with torch.nn.attention.sdpa_kernel(backends):
+                x = F.scaled_dot_product_attention(q, k, v, relative_position_bias, dropout_p=self.attn_drop_value)
         else:
             attn = (q @ k.transpose(-2, -1))  # (num_windows*b, num_heads, n, n)
             attn = attn + relative_position_bias
@@ -901,6 +938,8 @@ class HybridBlock(nn.Module):
         dfl_num_heads (int): Number of heads in the linear attention. Default: 1
     """
 
+    fast = False  # fast inference path, switched by FastInference.set_fast
+
     def __init__(self, dim, input_resolution, window_size, shift_size, mlp_ratio=4, qkv_bias=True, drop=0.,
                  drop_path=0., act_layer=nn.GELU, norm_layer=nn.LayerNorm, share="N", mhsa_num_heads=2,
                  dfl_num_heads=1, **kwargs):
@@ -961,6 +1000,7 @@ class HybridBlock(nn.Module):
         ws = self.window_size
         nh = h // ws
         nw = w // ws
+        check = self.training or not self.fast  # NaN/Inf checks
 
         # part1: Window-MHSA
         shortcut = x
@@ -977,7 +1017,7 @@ class HybridBlock(nn.Module):
         x_win = self.mlp1(self.norm2(x_win), x_size) + x_win
         x = shortcut * self.scale1 + x_win
 
-        if has_nan_or_inf(x):
+        if check and has_nan_or_inf(x):
             raise ValueError("Input contains NaN or Inf.")
 
         # part2: Linear Attention
@@ -991,7 +1031,7 @@ class HybridBlock(nn.Module):
         x = x + self.drop_path(self.norm4(self.mlp2(x, x_size)))
         x = x + self.scale2 * shortcut
 
-        if has_nan_or_inf(x):
+        if check and has_nan_or_inf(x):
             raise ValueError("Input contains NaN or Inf.")
 
         if self.share == 'N':
@@ -1259,8 +1299,88 @@ class ResidualGroup(nn.Module):
             return self.patch_embed(self.esa(self.conv(out) + self.patch_unembed(x, x_size)))
 
 
+# -------------------------------------------------- Fast inference --------------------------------------------------
+# Kernels PyTorch may choose from for the large-window attention in fast mode: its fused kernels first, the plain
+# implementation last so that every device still has one.
+FAST_SDP_BACKENDS = [getattr(SDPBackend, name)
+                     for name in ('FLASH_ATTENTION', 'EFFICIENT_ATTENTION', 'CUDNN_ATTENTION', 'MATH')
+                     if hasattr(SDPBackend, name)]
+
+
+def triton_available(device):
+    """Whether ``torch.compile`` can generate Triton kernels for ``device``."""
+    if device.type != 'cuda' or not hasattr(torch, 'compile'):
+        return False
+    try:
+        import triton  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
+class FastInference:
+    """The ``fast`` option of UCAN and UCAN-L. The model itself computes in ``_forward``.
+
+    fast=False     The default path. Nothing changes.
+    fast=True      Inference skips the NaN/Inf checks, lets PyTorch use its fused kernel for the large-window
+                   attention and builds the position tables once per layer. Runs on every device PyTorch runs on
+                   and needs no warm-up.
+    fast='triton'  As ``True``, and the network is compiled by ``torch.compile``, which generates Triton kernels
+                   for the GPU. The compiler runs for the first ``max_compiled_sizes`` input sizes (minutes each);
+                   later sizes reuse those kernels where they fit and otherwise run as ``fast=True``. Where Triton
+                   cannot be used the model says so once and continues as ``fast=True``.
+
+    Training always takes the default path. The fast modes run other kernels than the default path, so their
+    outputs agree with it closely but not bit for bit.
+    """
+
+    max_compiled_sizes = 2  # the second size makes torch.compile build kernels for variable sizes
+
+    def set_fast(self, fast=True):
+        if fast not in (False, True, 'triton'):
+            raise ValueError(f"fast must be False, True or 'triton', got {fast!r}")
+        self.fast = fast
+        self._compiled_forward = None
+        self._compiled_sizes = set()
+        for m in self.modules():
+            if isinstance(m, (HybridBlock, WindowsAttention, SDFL, DFRL)):
+                m.fast = bool(fast)
+
+    def forward(self, x):
+        if self.fast == 'triton' and not self.training:
+            return self._forward_triton(x)
+        return self._forward(x)
+
+    def _forward_triton(self, x):
+        logger = get_root_logger()
+        if self._compiled_forward is None:
+            if triton_available(x.device):
+                logger.info('fast=triton: compiling the network with torch.compile. '
+                            'The first image of each new size takes a few minutes.')
+                self._compiled_forward = torch.compile(self._forward)
+            else:
+                logger.warning(f'fast=triton: Triton is not available for device "{x.device}", '
+                               'continuing with fast=True.')
+                self._compiled_forward = False
+        if self._compiled_forward:
+            size = tuple(x.shape[-2:])
+            may_compile = size in self._compiled_sizes or len(self._compiled_sizes) < self.max_compiled_sizes
+            try:
+                if may_compile or not hasattr(torch.compiler, 'set_stance'):
+                    self._compiled_sizes.add(size)
+                    return self._compiled_forward(x)
+                # enough sizes compiled: use the kernels where they fit, run uncompiled where they do not
+                with torch.compiler.set_stance('eager_on_recompile'):
+                    return self._compiled_forward(x)
+            except Exception as error:
+                logger.warning(f'fast=triton: the compiled network failed ({type(error).__name__}), '
+                               'continuing with fast=True.')
+                self._compiled_forward = False
+        return self._forward(x)
+
+
 @ARCH_REGISTRY.register()
-class UCAN(nn.Module):
+class UCAN(FastInference, nn.Module):
     r""" UCAN: Unified Convolutional Attention Network for Expansive Receptive Fields in Lightweight Super-Resolution.
 
     Four residual groups of four HybridBlocks. With the default ``share`` the groups work in pairs: the first one
@@ -1285,6 +1405,7 @@ class UCAN(nn.Module):
            img_range (float): Image range. 1. or 255.
            upsampler (str): Reconstruction module. 'pixelshuffle' / 'pixelshuffledirect' / None
            resi_connection (str): Convolutional block before residual connection. '1conv' / '3conv'
+           fast (bool | str): Faster inference, False / True / 'triton'. See FastInference. Default: False
        """
 
     num_groups = 4
@@ -1309,6 +1430,7 @@ class UCAN(nn.Module):
                  img_range=1.,
                  upsampler='pixelshuffledirect',
                  resi_connection='1conv',
+                 fast=False,
                  **kwargs):
         super(UCAN, self).__init__()
         num_in_ch = in_chans
@@ -1402,6 +1524,7 @@ class UCAN(nn.Module):
             self.conv_last = nn.Conv2d(embed_dim, num_out_ch, 3, 1, 1)
 
         self.apply(self._init_weights)
+        self.set_fast(fast)
 
     def _init_weights(self, m):
         if isinstance(m, nn.Linear):
@@ -1428,7 +1551,7 @@ class UCAN(nn.Module):
 
         return x
 
-    def forward(self, x):
+    def _forward(self, x):
         # padding (mirror) to a multiple of the window size
         h_ori, w_ori = x.size()[-2], x.size()[-1]
         mod = self.window_size

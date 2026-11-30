@@ -67,6 +67,7 @@ network_g:
   use_checkpoint: False
   upsampler: 'pixelshuffledirect'
   resi_connection: '1conv'
+  fast: false  # true or triton for faster inference, see README
 
 # path
 path:
