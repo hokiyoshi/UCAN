@@ -1,88 +1,102 @@
 import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from timm.layers import DropPath, to_2tuple, trunc_normal_
+import torch.utils.checkpoint
 from einops import rearrange
+from timm.layers import DropPath, to_2tuple, trunc_normal_
+from torch.nn.attention import SDPBackend
+
 from basicsr.utils.registry import ARCH_REGISTRY
-from torch.nn.attention import SDPBackend, sdpa_kernel
+
 
 def has_nan_or_inf(tensor: torch.Tensor) -> bool:
     """Returns True if tensor contains any NaN or ±Inf."""
     return not torch.isfinite(tensor).all()
 
-# --------------------
-class HedgehogFeatureMap(nn.Module):
 
-    r"""
-    Hedgehog feature map as introduced in
-    `The Hedgehog & the Porcupine: Expressive Linear Attentions with Softmax Mimicry <https://arxiv.org/abs/2402.04347>`_
+# ------------------------------------------- Linear attention helpers -------------------------------------------
+class HedgehogFeatureMap(nn.Module):
+    r"""Hedgehog feature map from `The Hedgehog & the Porcupine: Expressive Linear Attentions with Softmax Mimicry
+    <https://arxiv.org/abs/2402.04347>`_.
+
+    A trainable linear map (initialised as the identity) followed by softmax([2x, -2x]), which doubles the
+    last dimension.
+
+    Args:
+        head_dim (int): Dimension of each attention head.
     """
 
-    def __init__(
-        self,
-        head_dim: int
-    ):
+    def __init__(self, head_dim: int):
         super().__init__()
-        # Trainable map
         self.layer = nn.Linear(head_dim, head_dim)
         self.init_weights_()
 
     def init_weights_(self):
-        """Initialize trainable map as identity"""
+        """Initialize the trainable map as the identity."""
         with torch.no_grad():
             identity = torch.eye(*self.layer.weight.shape[-2:], dtype=torch.float)
             self.layer.weight.copy_(identity.to(self.layer.weight))
         nn.init.zeros_(self.layer.bias)
 
     def forward(self, x: torch.Tensor):
-        x = self.layer(x)  # shape b, h, l, d
-        return torch.cat([2*x, -2*x], dim=-1).softmax(-1)
-    
+        x = self.layer(x)  # b, h, l, d
+        return torch.cat([2 * x, -2 * x], dim=-1).softmax(-1)
+
+
 class RotaryEmbedding(nn.Module):
+    """Rotary position embedding (RoPE) for tensors of shape (B, n_heads, T, head_dim).
+
+    Subclasses provide ``apply_rotary_pos_embed``, which ``forward`` calls.
+
+    Args:
+        d_model (int): Total channels over all heads.
+        n_heads (int): Number of heads.
+        rope_theta (float): RoPE base. Default: 10000
+        max_sequence_length (int): Longest wavelength kept when ``fope`` is True. Default: 8192
+        fope (bool): If True, drop the frequencies whose wavelength exceeds ``max_sequence_length``. Default: False
+    """
+
     def __init__(
         self,
         *,
         d_model: int,
         n_heads: int,
-        rope_theta: float           = 10_000.0,
-        max_sequence_length: int    = 8192,
-        fope: bool                  = False,     # filter out too-high freqs if True
+        rope_theta: float = 10_000.0,
+        max_sequence_length: int = 8192,
+        fope: bool = False,
     ):
         super().__init__()
-        # store hyper-params exactly once
-        self.d_model             = d_model
-        self.n_heads             = n_heads
-        self.rope_theta          = rope_theta
+        self.d_model = d_model
+        self.n_heads = n_heads
+        self.rope_theta = rope_theta
         self.max_sequence_length = max_sequence_length
-        self.fope                = fope
+        self.fope = fope
 
-        # per-head dimension
-        self.dim       = d_model // n_heads
-        self.inv_freq  = self.get_inv_freq(self.dim)
+        self.dim = d_model // n_heads  # per-head dimension
+        self.inv_freq = self.get_inv_freq(self.dim)
 
-    # --------------------------------------------------------------------- helpers
     def get_inv_freq(self, dim: int) -> torch.Tensor:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         inv_freq = 1.0 / (
             self.rope_theta
             ** (torch.arange(0, dim, 2, device=device, dtype=torch.float) / dim)
         )
-        if self.fope:                                   # optional FOPE trimming
+        if self.fope:
             inv_freq[inv_freq < 2 * torch.pi / self.max_sequence_length] = 0
             inv_freq = inv_freq[inv_freq != 0.0]
-        return inv_freq[None, :] # shape: (1, dim//2)
+        return inv_freq[None, :]  # (1, dim // 2)
 
-    # --------------------------------------------------------------------- rotary core
     def get_rotary_embedding(self, seq_len: int):
         device = self.inv_freq.device
         with torch.autocast(device.type, enabled=False):
-            seq   = torch.arange(seq_len, device=device, dtype=torch.float)
-            freqs = torch.einsum("t,hd -> htd", seq, self.inv_freq)     # [L, D/2]
+            seq = torch.arange(seq_len, device=device, dtype=torch.float)
+            freqs = torch.einsum("t,hd -> htd", seq, self.inv_freq)  # (1, L, D/2)
 
             if self.fope:
-                positions = freqs.unsqueeze(0)                        # [1,L,D/2]
-            else:                                                     # duplicate
+                positions = freqs.unsqueeze(0)  # (1, 1, L, D/2)
+            else:
                 positions = torch.cat((freqs, freqs), dim=-1).unsqueeze(0)
             return positions.sin(), positions.cos()
 
@@ -96,13 +110,11 @@ class RotaryEmbedding(nn.Module):
     def apply_rotary_pos_emb(self, pos_sin, pos_cos, t):
         return ((t * pos_cos) - (self.rotate_half(t) * pos_sin)).to(t.dtype)
 
-    # --------------------------------------------------------------------- forward
     def forward(self, x, all_len):
         """
-        Parameters
-        ----------
-        x       : [B, n_heads, T, head_dim]
-        all_len : full sequence length in the current context/window
+        Args:
+            x: (B, n_heads, T, head_dim)
+            all_len (int): Full sequence length in the current context.
         """
         with torch.autocast(x.device.type, enabled=False):
             x_len = x.shape[-2]
@@ -110,34 +122,36 @@ class RotaryEmbedding(nn.Module):
             pos_sin, pos_cos = pos_sin.type_as(x), pos_cos.type_as(x)
 
             x = self.apply_rotary_pos_embed(
-                pos_sin[..., all_len - x_len : all_len, :],
-                pos_cos[..., all_len - x_len : all_len, :],
+                pos_sin[..., all_len - x_len:all_len, :],
+                pos_cos[..., all_len - x_len:all_len, :],
                 x,
             )
             return x
 
 
-# ---------------------------------------------------------------------------
-# Fourier Embedding (hyper-parameter version of the sample) -----------------
-# ---------------------------------------------------------------------------
 class FourierEmbedding(RotaryEmbedding):
-    """
-    RotaryEmbedding + learnable Fourier mixing.
+    """Fourier position embedding: RoPE whose sin/cos terms are mixed by learnable per-head coefficients.
 
-    Setting `learnable=True` makes the sin/cos coefficient tensors trainable.
+    Args:
+        d_model (int): Total channels over all heads.
+        n_heads (int): Number of heads.
+        rope_theta (float): RoPE base. Default: 10000
+        max_sequence_length (int): Longest wavelength kept when ``fope`` is True. Default: 4096
+        fope (bool): If True, drop the frequencies whose wavelength exceeds ``max_sequence_length``. Default: True
+        rope_fourier_init_norm_gain (float): Gain of the Xavier initialisation of the coefficients. Default: 0.3
+        learnable (bool): If True, the sin/cos coefficients are trainable. Default: True
     """
+
     def __init__(
         self,
         *,
         d_model: int,
         n_heads: int,
-        # rotary hyper-params
-        rope_theta: float        = 10_000,
+        rope_theta: float = 10_000,
         max_sequence_length: int = 4096,
-        fope: bool               = True,
-        # fourier-specific
+        fope: bool = True,
         rope_fourier_init_norm_gain: float = 0.3,
-        learnable: bool           = True,
+        learnable: bool = True,
     ):
         super().__init__(
             d_model=d_model,
@@ -148,10 +162,10 @@ class FourierEmbedding(RotaryEmbedding):
         )
 
         self.head_dim = d_model // n_heads
-        self.input_dim  = self.inv_freq.size(-1)
-        self.output_dim = self.input_dim if self.input_dim <= self.head_dim//4 else self.head_dim//4
+        self.input_dim = self.inv_freq.size(-1)
+        self.output_dim = self.input_dim if self.input_dim <= self.head_dim // 4 else self.head_dim // 4
 
-        # sin & cos coefficient tensors ( n_heads × in_dim × out_dim )
+        # sin & cos coefficients (n_heads x input_dim x output_dim)
         self.sin_coef = nn.Parameter(
             torch.randn(n_heads, self.input_dim, self.output_dim),
             requires_grad=learnable,
@@ -161,13 +175,12 @@ class FourierEmbedding(RotaryEmbedding):
             requires_grad=learnable,
         )
 
-        # Xavier init with given gain
         torch.nn.init.xavier_normal_(self.sin_coef, gain=rope_fourier_init_norm_gain)
         torch.nn.init.xavier_normal_(self.cos_coef, gain=rope_fourier_init_norm_gain)
 
         with torch.no_grad():
-            # add identity so first iteration reproduces classic RoPE
-            if self.input_dim == self.output_dim:    
+            # add an (identity-like) eye so that the initial embedding is close to plain RoPE
+            if self.input_dim == self.output_dim:
                 self.sin_coef += torch.eye(self.input_dim, device=self.sin_coef.device)
                 self.cos_coef += torch.eye(self.input_dim, device=self.cos_coef.device)
             else:
@@ -176,16 +189,16 @@ class FourierEmbedding(RotaryEmbedding):
 
     def get_step_eye(self, _param):
         _param = torch.zeros_like(_param)
-        
+
         step = math.ceil(self.input_dim / self.output_dim)
         for i in range(self.output_dim):
-            if i*step < self.input_dim:
-                _param[..., i*step, i] = 1.0
-        
+            if i * step < self.input_dim:
+                _param[..., i * step, i] = 1.0
+
         return _param
-    # --------------------------------------------------------------------- override mix
+
     def apply_rotary_pos_embed(self, pos_sin, pos_cos, t):
-        # Fourier mix (ℓ1-normalized along in_dim, exactly like the sample)
+        # Fourier mix, l1-normalised along input_dim
         fourier_sin = torch.einsum(
             "bhtD, hDd -> bhtd",
             pos_sin,
@@ -197,7 +210,7 @@ class FourierEmbedding(RotaryEmbedding):
             self.cos_coef / self.cos_coef.sum(dim=-2, keepdim=True),
         )
 
-        # pad back to head_dim // 2 if we reduced dimensionality
+        # pad back to head_dim // 2
         fourier_sin = F.pad(
             fourier_sin,
             pad=(0, self.dim // 2 - fourier_sin.size(-1)),
@@ -211,14 +224,16 @@ class FourierEmbedding(RotaryEmbedding):
             value=1,
         )
 
-        # duplicate to full D and call base apply
+        # duplicate to the full head_dim and rotate
         fourier_sin = torch.cat((fourier_sin, fourier_sin), dim=-1)
         fourier_cos = torch.cat((fourier_cos, fourier_cos), dim=-1)
         return super().apply_rotary_pos_emb(fourier_sin, fourier_cos, t)
 
 
+# ------------------------------------------- Convolutional modules -------------------------------------------
 class ChannelAttention(nn.Module):
     """Channel attention used in RCAN.
+
     Args:
         num_feat (int): Channel number of intermediate features.
         squeeze_factor (int): Channel squeeze factor. Default: 16.
@@ -236,44 +251,47 @@ class ChannelAttention(nn.Module):
     def forward(self, x):
         y = self.attention(x)
         return x * y
-        
-class MBConv(nn.Module):
-    def __init__(
-            self,
-        dim_in,
-        dim_out,
-        expansion_rate = 1,
-        shrinkage_rate = 0.25,
-        dropout = 0.):
 
+
+class MBConv(nn.Module):
+    """Inverted residual block on a token sequence (B, H*W, C).
+
+    1x1 conv -> GELU -> 3x3 depth-wise conv -> GELU -> channel attention -> 1x1 conv, plus a skip connection.
+
+    Args:
+        dim_in (int): Number of input channels.
+        dim_out (int): Number of output channels (must equal dim_in for the skip connection).
+        expansion_rate (float): Ratio of hidden channels to dim_out. Default: 1
+        shrinkage_rate (float): Unused. Default: 0.25
+        dropout (float): Unused. Default: 0.
+    """
+
+    def __init__(self, dim_in, dim_out, expansion_rate=1, shrinkage_rate=0.25, dropout=0.):
         super().__init__()
         hidden_dim = int(expansion_rate * dim_out)
-        stride = 1
 
         self.net = nn.Sequential(
             nn.Conv2d(dim_in, hidden_dim, 1),
-            # nn.BatchNorm2d(hidden_dim),
             nn.GELU(),
-            nn.Conv2d(hidden_dim, hidden_dim, 3, stride = stride, padding = 1, groups = hidden_dim),
-            # nn.BatchNorm2d(hidden_dim),
+            nn.Conv2d(hidden_dim, hidden_dim, 3, stride=1, padding=1, groups=hidden_dim),
             nn.GELU(),
             ChannelAttention(hidden_dim, squeeze_factor=4),
             nn.Conv2d(hidden_dim, dim_out, 1),
-            # nn.BatchNorm2d(dim_out)
         )
 
     def forward(self, x, x_size):
         shortcut = x
-        B, L, C = x.shape
+        B, _, C = x.shape
         H, W = x_size
         x = x.permute(0, 2, 1).contiguous().view(B, C, H, W)
-        return self.net(x).contiguous().view(B, -1, H*W).permute(0,2,1) + shortcut
-        
+        return self.net(x).contiguous().view(B, -1, H * W).permute(0, 2, 1) + shortcut
+
+
 class PatchEmbed(nn.Module):
-    r""" Image to Patch Embedding
+    r"""Image to Patch Embedding: (B, C, H, W) -> (B, H*W, C), with an optional normalization.
 
     Args:
-        img_size (int): Image size.  Default: 224.
+        img_size (int): Image size. Default: 224.
         patch_size (int): Patch token size. Default: 4.
         in_chans (int): Number of input image channels. Default: 3.
         embed_dim (int): Number of linear projection output channels. Default: 96.
@@ -299,11 +317,10 @@ class PatchEmbed(nn.Module):
             self.norm = None
 
     def forward(self, x):
-        x = x.flatten(2).transpose(1, 2)  # 结构为 [B, num_patches, C]
+        x = x.flatten(2).transpose(1, 2)  # B, num_patches, C
         if self.norm is not None:
-            x = self.norm(x)  # 归一化
+            x = self.norm(x)
         return x
-
 
     def flops(self):
         Ho, Wo = self.patches_resolution
@@ -311,46 +328,46 @@ class PatchEmbed(nn.Module):
         if self.norm is not None:
             flops += Ho * Wo * self.embed_dim
         return flops
-        
-class PatchUnEmbed(nn.Module):
-    r""" Image to Patch Unembedding
 
-    输入:
-        img_size (int): 图像的大小，默认为 224*224.
-        patch_size (int): Patch token 的大小，默认为 4*4.
-        in_chans (int): 输入图像的通道数，默认为 3.
-        embed_dim (int): 线性 projection 输出的通道数，默认为 96.
-        norm_layer (nn.Module, optional): 归一化层， 默认为N None.
+
+class PatchUnEmbed(nn.Module):
+    r"""Patch to Image Unembedding: (B, H*W, C) -> (B, C, H, W).
+
+    Args:
+        img_size (int): Image size. Default: 224.
+        patch_size (int): Patch token size. Default: 4.
+        in_chans (int): Number of input image channels. Default: 3.
+        embed_dim (int): Number of linear projection output channels. Default: 96.
+        norm_layer (nn.Module, optional): Unused. Default: None
     """
 
     def __init__(self, img_size=224, patch_size=4, in_chans=3, embed_dim=96, norm_layer=None):
         super().__init__()
-        img_size = to_2tuple(img_size)  # 图像的大小，默认为 224*224
-        patch_size = to_2tuple(patch_size)  # Patch token 的大小，默认为 4*4
-        patches_resolution = [img_size[0] // patch_size[0], img_size[1] // patch_size[1]]  # patch 的分辨率
+        img_size = to_2tuple(img_size)
+        patch_size = to_2tuple(patch_size)
+        patches_resolution = [img_size[0] // patch_size[0], img_size[1] // patch_size[1]]
         self.img_size = img_size
         self.patch_size = patch_size
         self.patches_resolution = patches_resolution
-        self.num_patches = patches_resolution[0] * patches_resolution[1]  # patch 的个数，num_patches
+        self.num_patches = patches_resolution[0] * patches_resolution[1]
 
-        self.in_chans = in_chans  # 输入图像的通道数
-        self.embed_dim = embed_dim  # 线性 projection 输出的通道数
+        self.in_chans = in_chans
+        self.embed_dim = embed_dim
 
     def forward(self, x, x_size):
-        B, HW, C = x.shape  # 输入 x 的结构
-        x = x.transpose(1, 2).view(B, -1, x_size[0], x_size[1])  # 输出结构为 [B, Ph*Pw, C]
+        B = x.shape[0]
+        x = x.transpose(1, 2).view(B, -1, x_size[0], x_size[1])  # B, C, H, W
         return x
 
 
-
 class UpsampleOneStep(nn.Sequential):
-    """UpsampleOneStep module (the difference with Upsample is that it always only has 1conv + 1pixelshuffle)
-       Used in lightweight SR to save parameters.
+    """UpsampleOneStep module (the difference with Upsample is that it always only has 1conv + 1pixelshuffle).
+    Used in lightweight SR to save parameters.
 
     Args:
         scale (int): Scale factor. Supported scales: 2^n and 3.
         num_feat (int): Channel number of intermediate features.
-
+        num_out_ch (int): Number of output channels.
     """
 
     def __init__(self, scale, num_feat, num_out_ch):
@@ -359,7 +376,6 @@ class UpsampleOneStep(nn.Sequential):
         m.append(nn.Conv2d(num_feat, (scale**2) * num_out_ch, 3, 1, 1))
         m.append(nn.PixelShuffle(scale))
         super(UpsampleOneStep, self).__init__(*m)
-
 
 
 class Upsample(nn.Sequential):
@@ -383,12 +399,15 @@ class Upsample(nn.Sequential):
             raise ValueError(f'scale {scale} is not supported. Supported scales: 2^n and 3.')
         super(Upsample, self).__init__(*m)
 
+
 class ESA(nn.Module):
-    """
-    Modification of Enhanced Spatial Attention (ESA), which is proposed by 
-    `Residual Feature Aggregation Network for Image Super-Resolution`
-    Note: `conv_max` and `conv3_` are NOT used here, so the corresponding codes
-    are deleted.
+    """Enhanced Spatial Attention (ESA) from `Residual Feature Aggregation Network for Image Super-Resolution`,
+    without the unused `conv_max` and `conv3_` branches.
+
+    Args:
+        esa_channels (int): Number of channels inside the attention branch.
+        n_feats (int): Number of input/output channels.
+        conv (type): Convolution class. Default: nn.Conv2d
     """
 
     def __init__(self, esa_channels, n_feats, conv=nn.Conv2d):
@@ -403,133 +422,134 @@ class ESA(nn.Module):
         self.relu = nn.ReLU(inplace=True)
 
     def forward(self, x):
-        c1_ = (self.conv1(x))
+        c1_ = self.conv1(x)
         c1 = self.conv2(c1_)
         v_max = F.max_pool2d(c1, kernel_size=7, stride=3)
         c3 = self.conv3(v_max)
-        c3 = F.interpolate(c3, (x.size(2), x.size(3)),
-                           mode='bilinear', align_corners=False)
+        c3 = F.interpolate(c3, (x.size(2), x.size(3)), mode='bilinear', align_corners=False)
         cf = self.conv_f(c1_)
         c4 = self.conv4(c3 + cf)
         m = self.sigmoid(c4)
         return x * m
-        
+
+
 class SpatialGate(nn.Module):
-    """ Spatial-Gate.
+    """Spatial gate: splits the channels in two halves and gates GELU(first half) with a depth-wise 7x7 conv
+    of the normalized second half.
+
     Args:
         dim (int): Half of input channels.
     """
+
     def __init__(self, dim):
         super().__init__()
         self.norm = nn.LayerNorm(dim)
-        self.conv = nn.Conv2d(dim, dim, kernel_size=7, stride=1, padding=3, groups=dim) # DW Conv
+        self.conv = nn.Conv2d(dim, dim, kernel_size=7, stride=1, padding=3, groups=dim)  # DW Conv
 
     def forward(self, x, H, W):
-        # Split
-        x1, x2 = x.chunk(2, dim = -1)
-        B, N, C = x.shape
-        x2 = self.conv(self.norm(x2).transpose(1, 2).contiguous().view(B, C//2, H, W)).flatten(2).transpose(-1, -2).contiguous()
+        x1, x2 = x.chunk(2, dim=-1)
+        B, _, C = x.shape
+        x2 = self.conv(self.norm(x2).transpose(1, 2).contiguous().view(B, C // 2, H, W))
+        x2 = x2.flatten(2).transpose(-1, -2).contiguous()
 
         return F.gelu(x1) * x2
 
+
 class SGFN(nn.Module):
-    """ Spatial-Gate Feed-Forward Network.
+    """Spatial-Gate Feed-Forward Network: fc1 -> spatial gate -> fc2.
+
     Args:
         in_features (int): Number of input channels.
         hidden_features (int | None): Number of hidden channels. Default: None
         out_features (int | None): Number of output channels. Default: None
-        act_layer (nn.Module): Activation layer. Default: nn.GELU
+        act_layer (nn.Module): Activation layer; built but not applied (the gate applies GELU). Default: nn.GELU
         drop (float): Dropout rate. Default: 0.0
     """
+
     def __init__(self, in_features, hidden_features=None, out_features=None, act_layer=nn.GELU, drop=0.):
         super().__init__()
         out_features = out_features or in_features
         hidden_features = hidden_features or in_features
         self.fc1 = nn.Linear(in_features, hidden_features)
         self.act = act_layer()
-        self.sg = SpatialGate(hidden_features//2)
-        self.fc2 = nn.Linear(hidden_features//2, out_features)
+        self.sg = SpatialGate(hidden_features // 2)
+        self.fc2 = nn.Linear(hidden_features // 2, out_features)
         self.drop = nn.Dropout(drop)
 
     def forward(self, x, x_size):
-            """
-            Input: x: (B, H*W, C), H, W
-            Output: x: (B, H*W, C)
-            """
-            H, W = x_size
-            x = self.fc1(x)
-            #x = self.act(x)
-            x = self.drop(x)
+        """
+        Input: x: (B, H*W, C), x_size: (H, W)
+        Output: x: (B, H*W, C)
+        """
+        H, W = x_size
+        x = self.fc1(x)
+        x = self.drop(x)
 
-            x = self.sg(x, H, W)
-            x = self.drop(x)
+        x = self.sg(x, H, W)
+        x = self.drop(x)
 
-            x = self.fc2(x)
-            x = self.drop(x)
-            return x
+        x = self.fc2(x)
+        x = self.drop(x)
+        return x
 
 
 class LKSA(nn.Module):
-    r"""
-    Large-Kernel Spatial Attention enhanced with an attention-based (Global Context)
-    dynamic 3x3 core. This version is self-contained and does not use inheritance.
+    r"""Large-Kernel Spatial Attention.
 
-    Args
-    ----
-    dim  : input / output channels
-    k    : total kernel size of the depth-wise spatial filter
-           (must be odd and one of {7, 11, 23, 35, 41, 53})
-    ratio: bottleneck ratio for the dynamic-kernel MLP
+    A depth-wise large-kernel filter (separable core, then dilated separable rim, plus an extra rim for k >= 35)
+    is added to a small 1x1 -> 3x3 -> 1x1 bottleneck branch, and the sum gates a 1x1 projection of the input.
+
+    Args:
+        dim (int): Number of input / output channels.
+        k (int): Effective kernel size of the depth-wise filter, one of {7, 11, 23, 35, 41, 53}. Default: 35
+        ratio (int): Channel reduction ratio of the bottleneck branch. Default: 4
     """
+
     STATIC_SPECS = {
-        7 : dict(core=3, dilate=1),
+        7: dict(core=3, dilate=1),
         11: dict(core=5, dilate=1),
         23: dict(core=5, dilate=2),
         35: dict(core=5, dilate=3, extra=11),
         41: dict(core=5, dilate=3, extra=13),
         53: dict(core=5, dilate=3, extra=17),
     }
+
     def __init__(self, dim: int, k: int = 35, ratio: int = 4):
         super().__init__()
         assert k in self.STATIC_SPECS, f"Unsupported k={k}"
         spec = self.STATIC_SPECS[k]
-        core_k    = spec["core"]
-        dil       = spec["dilate"]
-        extra_k   = spec.get("extra", 0)
+        core_k = spec["core"]
+        dil = spec["dilate"]
+        extra_k = spec.get("extra", 0)
 
-        # ---------- static LKA rim (depth-wise) ----------
-        self.conv_h = nn.Conv2d(dim, dim, kernel_size=(1, core_k), padding=(0, (core_k-1)//2), groups=dim)
-        self.conv_v = nn.Conv2d(dim, dim, kernel_size=(core_k, 1), padding=((core_k-1)//2, 0), groups=dim)
-        self.conv_dh = nn.Conv2d(dim, dim, kernel_size=(1, core_k), padding=(0, dil * (core_k//2)), dilation=dil, groups=dim)
-        self.conv_dv = nn.Conv2d(dim, dim, kernel_size=(core_k, 1), padding=(dil * (core_k//2), 0), dilation=dil, groups=dim)
+        # depth-wise large-kernel filter
+        self.conv_h = nn.Conv2d(dim, dim, kernel_size=(1, core_k), padding=(0, (core_k - 1) // 2), groups=dim)
+        self.conv_v = nn.Conv2d(dim, dim, kernel_size=(core_k, 1), padding=((core_k - 1) // 2, 0), groups=dim)
+        self.conv_dh = nn.Conv2d(
+            dim, dim, kernel_size=(1, core_k), padding=(0, dil * (core_k // 2)), dilation=dil, groups=dim)
+        self.conv_dv = nn.Conv2d(
+            dim, dim, kernel_size=(core_k, 1), padding=(dil * (core_k // 2), 0), dilation=dil, groups=dim)
 
         if extra_k:  # k >= 35
-            self.conv_big_h = nn.Conv2d(dim, dim, kernel_size=(1, extra_k), padding=(0, dil * (extra_k//2)), dilation=dil, groups=dim)
-            self.conv_big_v = nn.Conv2d(dim, dim, kernel_size=(extra_k, 1), padding=(dil * (extra_k//2), 0), dilation=dil, groups=dim)
+            self.conv_big_h = nn.Conv2d(
+                dim, dim, kernel_size=(1, extra_k), padding=(0, dil * (extra_k // 2)), dilation=dil, groups=dim)
+            self.conv_big_v = nn.Conv2d(
+                dim, dim, kernel_size=(extra_k, 1), padding=(dil * (extra_k // 2), 0), dilation=dil, groups=dim)
         else:
             self.conv_big_h = self.conv_big_v = nn.Identity()
 
-        # ----------  3x3 ----------
-        mid = int(dim * ratio)
-        self.conv3 = nn.Sequential(nn.Conv2d(dim, dim // ratio, 1, 1, 0),
-                        nn.GELU(),
-                        nn.Conv2d(dim // ratio, dim // ratio, 3, 1, 1),
-                        nn.GELU(),
-                        nn.Conv2d(dim // ratio, dim, 1, 1, 0))
+        # bottleneck 3x3 branch
+        self.conv3 = nn.Sequential(
+            nn.Conv2d(dim, dim // ratio, 1, 1, 0),
+            nn.GELU(),
+            nn.Conv2d(dim // ratio, dim // ratio, 3, 1, 1),
+            nn.GELU(),
+            nn.Conv2d(dim // ratio, dim, 1, 1, 0))
 
-        self.k_size = k  # full spatial size (after padding)
-
-        # 1x1 fuse
+        # 1x1 projection that is gated
         self.channel = nn.Conv2d(dim, dim, 1)
 
-
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """
-        Forward pass for LKSA.
-        """
-        B, C, H, W = x.shape
-
-        # ---------------- static LKA pathway ----------------
         y = self.conv_h(x)
         y = self.conv_v(y)
         y = self.conv_dh(y)
@@ -538,12 +558,23 @@ class LKSA(nn.Module):
         large_kn = self.conv_big_v(y)
 
         out = self.channel(x) * (large_kn + self.conv3(x))
-       
         return out
-# -------------------------------------- Dual Fusion Block ---------------------------------------
 
 
+# ------------------------------------------- Dual linear attention -------------------------------------------
 class SDFL(nn.Module):
+    r"""Dual linear attention that computes its own query and key (used in groups with share='N').
+
+    Half of the output comes from a spatial linear attention (Hedgehog feature maps, Fourier position embedding
+    and a depth-wise LePE conv on v), the other half from a channel attention over the same q, k, v.
+    ``forward`` also returns (q, k) so that the next group (DFRL) can reuse them.
+
+    Args:
+        dim (int): Number of input channels.
+        input_resolution (tuple[int]): Input resolution.
+        num_heads (int): Number of attention heads.
+        qkv_bias (bool, optional): If True, add a learnable bias to query, key, value. Default: True
+    """
 
     def __init__(self, dim, input_resolution, num_heads,
                  attn_drop=0., qkv_bias=True, proj_drop=0., **kwargs):
@@ -551,13 +582,10 @@ class SDFL(nn.Module):
         self.dim = dim
         self.input_resolution = input_resolution
         self.num_heads = num_heads
-        self.eps = 1e-6                              
+        self.eps = 1e-6
         self.attn_drop = nn.Dropout(attn_drop)
 
-        # ------------------- unchanged -------------------
         self.head_dim = dim // 2 // num_heads
-        self.after_taylor_dim = (self.head_dim + 1) * (self.head_dim + 2) // 2
-        self.after_taylor_dim += self.after_taylor_dim % 2                # make even
 
         self.q = nn.Linear(dim, dim // 2, bias=qkv_bias)
         self.k = nn.Linear(dim, dim // 2, bias=qkv_bias)
@@ -566,7 +594,6 @@ class SDFL(nn.Module):
         self.ln_q = HedgehogFeatureMap(self.head_dim)
         self.ln_k = HedgehogFeatureMap(self.head_dim)
 
-        self.scale = self.head_dim ** -0.5
         self.lepe = nn.Conv2d(dim // 2, dim // 2, 3, padding=1, groups=dim // 2)
 
         self.proj = nn.Linear(dim, dim)
@@ -579,18 +606,15 @@ class SDFL(nn.Module):
             learnable=True,
             rope_fourier_init_norm_gain=0.5
         )
-        
-    # ---------- helpers (unchanged) ----------
+
     def spatial_brand(self, q, k, v, x_size):
+        """Spatial linear attention branch."""
         b, n, c = v.shape
         h, w = x_size
-
-        shortcut = v.clone()
 
         num_heads = self.num_heads
         head_dim = c // num_heads
         q, k, v = [t.view(b, n, num_heads, head_dim).transpose(1, 2) for t in (q, k, v)]
-        oq, ok = q, k
 
         q = self.ln_q(q)
         k = self.ln_k(k)
@@ -605,10 +629,10 @@ class SDFL(nn.Module):
         x = x.transpose(1, 2).reshape(b, n, c)
         v_img = v.transpose(-1, -2).reshape(b, head_dim * num_heads, h, w)
         gate = self.lepe(v_img).reshape(b, c, n).permute(0, 2, 1) + x
-        return gate 
+        return gate
 
     def channel_brand(self, _q, _k, _v):
-        B, L, C = _q.shape
+        """Channel attention branch."""
         q, k, v = map(lambda t: rearrange(t, 'b l c -> b c l'), (_q, _k, _v))
         q = F.normalize(q, dim=-1)
         k = F.normalize(k, dim=-1)
@@ -616,21 +640,18 @@ class SDFL(nn.Module):
         attn = attn.softmax(dim=-1)
         return (attn @ v).transpose(-1, -2)
 
-    # ---------- forward with dispersion gate ----------
     def forward(self, x, x_size):
         """
-        x: (B, N, C)  where N = H*W
+        Args:
+            x: (B, N, C) where N = H*W
         """
-        b, n, c = x.shape
-
-        # standard projections
         q, k, v = self.q(x), self.k(x), self.v(x)
 
-        # 2. two half-channel branches
+        # two half-channel branches
         x_spatial = self.spatial_brand(q, k, v, x_size)
         x_channel = self.channel_brand(q, k, v)
 
-        # 3. concatenate halves, project, dropout
+        # concatenate halves, project, dropout
         out = torch.cat([x_spatial, x_channel], dim=-1)
         out = self.proj_drop(self.proj(out))
 
@@ -639,45 +660,40 @@ class SDFL(nn.Module):
     def extra_repr(self) -> str:
         return f'dim={self.dim}, input_resolution={self.input_resolution}, num_heads={self.num_heads}'
 
+
 class DFRL(nn.Module):
-    r""" Linear Attention with LePE and RoPE.
+    r"""Dual linear attention that reuses the query and key of the previous group's SDFL (used with share='F').
+
+    Same two branches as SDFL; only the value is projected from the input.
 
     Args:
         dim (int): Number of input channels.
+        input_resolution (tuple[int]): Input resolution.
         num_heads (int): Number of attention heads.
-        qkv_bias (bool, optional):  If True, add a learnable bias to query, key, value. Default: True
+        qkv_bias (bool, optional): Unused (the value projection always has a bias). Default: True
     """
 
-    def __init__(self, dim, input_resolution, num_heads, attn_drop = 0., qkv_bias=True, proj_drop=0., **kwargs):
-
+    def __init__(self, dim, input_resolution, num_heads, attn_drop=0., qkv_bias=True, proj_drop=0., **kwargs):
         super().__init__()
         self.dim = dim
         self.input_resolution = input_resolution
         self.num_heads = num_heads
         self.attn_drop = nn.Dropout(attn_drop)
-        self.eps = 1e-6   
-        self.head_dim = dim // 2 // num_heads 
-        self.after_taylor_dim = (self.head_dim + 1)* (self.head_dim +2) // 2
-        self.after_taylor_dim = self.after_taylor_dim if self.after_taylor_dim % 2 == 0 else self.after_taylor_dim + 2
+        self.eps = 1e-6
+        self.head_dim = dim // 2 // num_heads
 
         self.v = nn.Linear(dim, dim // 2)
-        
-        # self.elu = nn.ELU()
+
         self.ln_q = HedgehogFeatureMap(self.head_dim)
         self.ln_k = HedgehogFeatureMap(self.head_dim)
 
-        # self.ln_q = TaylorFeatureMap(self.head_dim)
-        # self.ln_k = TaylorFeatureMap(self.head_dim)
-        
-        self.scale = self.head_dim ** (-0.5)
-        # self.dwc = nn.Conv2d(in_channels=self.head_dim // 2, out_channels=self.head_dim // 2, kernel_size=3,
-        #                     groups=self.head_dim // 2, padding=3 // 2)
+        # One conv registered under two names; both keys are in the released checkpoints.
         self.lepe = self.dwc = nn.Conv2d(
-                    in_channels=dim // 2,
-                    out_channels=dim // 2,
-                    kernel_size=3, padding=1,
-                    groups=dim // 2
-                )
+            in_channels=dim // 2,
+            out_channels=dim // 2,
+            kernel_size=3, padding=1,
+            groups=dim // 2
+        )
 
         self.proj = nn.Linear(dim, dim)
 
@@ -686,89 +702,92 @@ class DFRL(nn.Module):
 
         self.pos_emb = FourierEmbedding(d_model=self.head_dim * 2 * self.num_heads,
                                         n_heads=self.num_heads,
-                                        learnable=True,                      # make coefficients trainable
+                                        learnable=True,
                                         rope_fourier_init_norm_gain=0.5)
-    
-    
+
     def spatial_brand(self, q, k, v, x_size):
+        """Spatial linear attention branch."""
         b, n, c = v.shape
         h, w = x_size
-
-        shortcut = v.clone()
 
         num_heads = self.num_heads
         head_dim = c // num_heads
         q, k, v = [t.view(b, n, num_heads, head_dim).transpose(1, 2) for t in (q, k, v)]
-        oq, ok = q, k
 
         q = self.ln_q(q)
         k = self.ln_k(k)
 
         q_fope = self.pos_emb(q, n)
         k_fope = self.pos_emb(k, n)
-        
-        # Test local monotonicity
-        #self.test_local_monotonicity(oq, ok)
-        
+
         z = 1.0 / (q @ k.mean(dim=-2, keepdim=True).transpose(-2, -1) + self.eps)
         kv = (k_fope.transpose(-2, -1) * (n ** -0.5)) @ (v * (n ** -0.5))
         x = q_fope @ kv * z
 
-        
         x = x.transpose(1, 2).reshape(b, n, c)
         v_img = v.transpose(-1, -2).reshape(b, head_dim * num_heads, h, w)
         gate = self.lepe(v_img).reshape(b, c, n).permute(0, 2, 1) + x
         return gate
+
     def channel_brand(self, _q, _k, _v):
-        B, L, C = _q.shape
-        
-        q,k,v = map(lambda t: rearrange(t, 'b l c -> b c l'), (_q,_k,_v))
-        
+        """Channel attention branch."""
+        q, k, v = map(lambda t: rearrange(t, 'b l c -> b c l'), (_q, _k, _v))
+
         q = F.normalize(q, dim=-1)
         k = F.normalize(k, dim=-1)
 
-        attn = (q @ k.transpose(-2, -1)) * self.temperature 
+        attn = (q @ k.transpose(-2, -1)) * self.temperature
         attn = attn.softmax(dim=-1)
-        out =  (attn @ v)
+        out = (attn @ v)
 
-        return out.transpose(-1,-2)
+        return out.transpose(-1, -2)
 
     def forward(self, x, share_qk, x_size):
         """
         Args:
             x: input features with shape of (B, N, C)
+            share_qk: (q, k) returned by the SDFL of the previous group
         """
-        b, n, c = x.shape
-        h,w = x_size
         q, k = share_qk
 
         v = self.v(x)
 
-        x_spatial_1 = self.spatial_brand(q,k, v, x_size)
+        x_spatial_1 = self.spatial_brand(q, k, v, x_size)
+        x_channel_1 = self.channel_brand(q, k, v)
 
-        x_channel_1 = self.channel_brand(q,k,v)
-
-        out = torch.cat([x_spatial_1, x_channel_1], dim = -1)
-
-        out = self.proj_drop(self.proj(out ))
+        out = torch.cat([x_spatial_1, x_channel_1], dim=-1)
+        out = self.proj_drop(self.proj(out))
 
         return out
 
-# ----------------------------------- Multihead Attention Block -----------------------------------
 
+# ------------------------------------------- Window attention -------------------------------------------
 class WindowsAttention(nn.Module):
-    def __init__(self, dim, window_size, num_heads, attn_drop=0., proj_drop=0., qkv_bias=True, flash=False):
+    r"""Window multi-head self-attention with a learnable relative position bias.
 
+    ``forward`` returns the output and the attention map (None when ``flash`` is True), which the next group's
+    SharedWindowsAttention reuses.
+
+    Args:
+        dim (int): Number of input channels.
+        window_size (tuple[int]): Height and width of the (square) window.
+        num_heads (int): Number of attention heads.
+        attn_drop (float, optional): Dropout ratio of attention weights. Default: 0.0
+        proj_drop (float, optional): Dropout ratio of output. Default: 0.0
+        qkv_bias (bool, optional): If True, add a learnable bias to query, key, value. Default: True
+        flash (bool, optional): If True, use F.scaled_dot_product_attention. Default: False
+    """
+
+    def __init__(self, dim, window_size, num_heads, attn_drop=0., proj_drop=0., qkv_bias=True, flash=False):
         super().__init__()
         self.dim = dim
         self.window_size = window_size  # Wh, Ww
         self.num_heads = num_heads
         self.qkv_bias = qkv_bias
-        self.attn_drop_value =attn_drop
+        self.attn_drop_value = attn_drop
         head_dim = dim // num_heads
         self.scale = head_dim ** -0.5
         self.flash = flash
-        
 
         # get pair-wise relative position index for each token inside the window
         pos = torch.arange(window_size[0])
@@ -776,9 +795,9 @@ class WindowsAttention(nn.Module):
         grid = rearrange(grid, 'c i j -> (i j) c')
         rel_pos = rearrange(grid, 'i ... -> i 1 ...') - rearrange(grid, 'j ... -> 1 j ...')
         rel_pos += window_size[0] - 1
-        rel_pos_indices = (rel_pos * torch.tensor([2 * window_size[0] - 1, 1])).sum(dim = -1)
+        rel_pos_indices = (rel_pos * torch.tensor([2 * window_size[0] - 1, 1])).sum(dim=-1)
 
-        # compresses the channel dimension of KV
+        # query, key and value projections
         self.to_qkv = nn.Linear(dim, dim * 3, bias=qkv_bias)
         self.attn_drop = nn.Dropout(attn_drop)
         self.proj = nn.Linear(dim, dim)
@@ -786,27 +805,26 @@ class WindowsAttention(nn.Module):
 
         # define a parameter table of relative position bias
         self.relative_position_bias_table = nn.Embedding((2 * window_size[0] - 1) ** 2, self.num_heads)
-        
-        self.register_buffer('rel_pos_indices', rel_pos_indices, persistent = False)
+
+        self.register_buffer('rel_pos_indices', rel_pos_indices, persistent=False)
         self.softmax = nn.Softmax(dim=-1)
 
-    def forward(self, x, mask=None):
+    def forward(self, x):
         b_, n, c = x.shape
-        
-        q,k,v = self.to_qkv(x).chunk(3, dim = -1)
-        q, k, v = map(lambda t: rearrange(t, 'b n (h d) -> b h n d', h = self.num_heads), (q, k, v))
+
+        q, k, v = self.to_qkv(x).chunk(3, dim=-1)
+        q, k, v = map(lambda t: rearrange(t, 'b n (h d) -> b h n d', h=self.num_heads), (q, k, v))
 
         q = q * self.scale
-        relative_position_bias = self.relative_position_bias_table(self.rel_pos_indices)  # nH, Wh*Ww, Wh*Ww
+        relative_position_bias = self.relative_position_bias_table(self.rel_pos_indices)  # Wh*Ww, Wh*Ww, nH
         relative_position_bias = rearrange(relative_position_bias, 'i j h -> h i j')
 
         attn = None
-        if self.flash == True: 
+        if self.flash:
             with torch.nn.attention.sdpa_kernel([SDPBackend.MATH, SDPBackend.FLASH_ATTENTION]):
                 x = F.scaled_dot_product_attention(q,k,v,relative_position_bias, dropout_p=self.attn_drop_value)
         else:
-        
-            attn = (q @ k.transpose(-2, -1))   # (num_windows*b, num_heads, n, n//4)
+            attn = (q @ k.transpose(-2, -1))  # (num_windows*b, num_heads, n, n)
             attn = attn + relative_position_bias
             attn = self.softmax(attn)
             attn = self.attn_drop(attn)
@@ -819,27 +837,37 @@ class WindowsAttention(nn.Module):
     def extra_repr(self) -> str:
         return f'dim={self.dim}, window_size={self.window_size}, num_heads={self.num_heads}, qkv_bias={self.qkv_bias}'
 
-class SharedWindowsAttention(nn.Module):
-    def __init__(self, dim, window_size, num_heads, attn_drop=0., proj_drop=0., qkv_bias=True):
 
+class SharedWindowsAttention(nn.Module):
+    r"""Window attention that reuses the attention map of the previous group's WindowsAttention.
+
+    Only the value and output projections are learned.
+
+    Args:
+        dim (int): Number of input channels.
+        window_size (tuple[int]): Height and width of the window.
+        num_heads (int): Number of attention heads.
+        attn_drop (float, optional): Unused. Default: 0.0
+        proj_drop (float, optional): Dropout ratio of output. Default: 0.0
+        qkv_bias (bool, optional): If True, add a learnable bias to the value. Default: True
+    """
+
+    def __init__(self, dim, window_size, num_heads, attn_drop=0., proj_drop=0., qkv_bias=True):
         super().__init__()
         self.dim = dim
         self.window_size = window_size  # Wh, Ww
         self.num_heads = num_heads
         self.qkv_bias = qkv_bias
-        head_dim = dim // num_heads
-        self.scale = head_dim ** -0.5
-        
-        # compresses the channel dimension of KV
+
         self.v = nn.Linear(dim, dim, bias=qkv_bias)
         self.proj = nn.Linear(dim, dim)
         self.proj_drop = nn.Dropout(proj_drop)
 
-    def forward(self, x, attn, mask=None):
+    def forward(self, x, attn):
         b_, n, c = x.shape
-        
+
         v = self.v(x)
-        v =  rearrange(v, 'b n (h d) -> b h n d', h = self.num_heads)
+        v = rearrange(v, 'b n (h d) -> b h n d', h=self.num_heads)
 
         x = (attn @ v)
         x = self.proj(x.transpose(1, 2).reshape(b_, n, c))
@@ -848,26 +876,34 @@ class SharedWindowsAttention(nn.Module):
 
     def extra_repr(self) -> str:
         return f'dim={self.dim}, window_size={self.window_size}, num_heads={self.num_heads}, qkv_bias={self.qkv_bias}'
-    
+
 
 # ------------------------------------------- Main part -------------------------------------------
 class HybridBlock(nn.Module):
-    r""" MLLA Block.
+    r"""Hybrid attention block: window MHSA + SGFN, then dual linear attention + SGFN.
+
+    With share='N' it computes the window attention map and the linear attention (q, k) and returns them; with
+    share='F' it reuses the ones passed in.
 
     Args:
         dim (int): Number of input channels.
-        input_resolution (tuple[int]): Input resulotion.
-        num_heads (int): Number of attention heads.
-        mlp_ratio (float): Ratio of mlp hidden dim to embedding dim.
+        input_resolution (tuple[int]): Input resolution.
+        window_size (int): Window size of the multi-head self-attention.
+        shift_size (int): Stored only; windows are never shifted.
+        mlp_ratio (float): Ratio of mlp hidden dim to embedding dim. Default: 4
         qkv_bias (bool, optional): If True, add a learnable bias to query, key, value. Default: True
         drop (float, optional): Dropout rate. Default: 0.0
         drop_path (float, optional): Stochastic depth rate. Default: 0.0
         act_layer (nn.Module, optional): Activation layer. Default: nn.GELU
-        norm_layer (nn.Module, optional): Normalization layer.  Default: nn.LayerNorm
+        norm_layer (nn.Module, optional): Normalization layer. Default: nn.LayerNorm
+        share (str): 'N' computes attention maps, 'F' reuses the maps of the previous group. Default: 'N'
+        mhsa_num_heads (int): Number of heads in multi-head self-attention. Default: 2
+        dfl_num_heads (int): Number of heads in the linear attention. Default: 1
     """
 
-    def __init__(self, dim, input_resolution, window_size, shift_size, mlp_ratio=4, qkv_bias=True, drop=0., drop_path=0.,
-                 act_layer=nn.GELU, norm_layer=nn.LayerNorm, share="N", mhsa_num_heads=2, dfl_num_heads=1, **kwargs):
+    def __init__(self, dim, input_resolution, window_size, shift_size, mlp_ratio=4, qkv_bias=True, drop=0.,
+                 drop_path=0., act_layer=nn.GELU, norm_layer=nn.LayerNorm, share="N", mhsa_num_heads=2,
+                 dfl_num_heads=1, **kwargs):
         super().__init__()
         self.dim = dim
         self.input_resolution = input_resolution
@@ -875,9 +911,9 @@ class HybridBlock(nn.Module):
         self.dfl_num_heads = dfl_num_heads
         self.mlp_ratio = mlp_ratio
         self.window_size = window_size
-        self.mlp_hidden_dim = int(mlp_ratio * dim) 
+        self.mlp_hidden_dim = int(mlp_ratio * dim)
         self.shift_size = shift_size
-        self.share = share  # N: None, L: Linear, A: Attention, F: Share full
+        self.share = share
 
         self.norm1 = norm_layer(dim)
         self.norm2 = norm_layer(dim)
@@ -900,55 +936,55 @@ class HybridBlock(nn.Module):
             )
 
         if self.share == 'N':
-            self.l_attn = SDFL(dim=dim, 
-                                  input_resolution=input_resolution, 
-                                  num_heads=dfl_num_heads, 
-                                  qkv_bias=qkv_bias)
+            self.l_attn = SDFL(dim=dim,
+                               input_resolution=input_resolution,
+                               num_heads=dfl_num_heads,
+                               qkv_bias=qkv_bias)
         else:
             self.l_attn = DFRL(dim=dim,
-                                  input_resolution=input_resolution,
-                                  num_heads=dfl_num_heads,
-                                  qkv_bias=qkv_bias)
+                               input_resolution=input_resolution,
+                               num_heads=dfl_num_heads,
+                               qkv_bias=qkv_bias)
 
         self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
 
-        
         self.mlp1 = SGFN(in_features=dim, hidden_features=self.mlp_hidden_dim, act_layer=act_layer, drop=drop)
         self.mlp2 = SGFN(in_features=dim, hidden_features=self.mlp_hidden_dim, act_layer=act_layer, drop=drop)
-        
+
         layer_scale = 1e-4
         self.scale1 = nn.Parameter(layer_scale * torch.ones(dim), requires_grad=True)
         self.scale2 = nn.Parameter(layer_scale * torch.ones(dim), requires_grad=True)
-    
 
-    def forward(self, x, x_size, attn = None, share_qk = None):
+    def forward(self, x, x_size, attn=None, share_qk=None):
         h, w = x_size
         b, n, c = x.shape
-        nh = h // self.window_size
-        nw = w // self.window_size
+        ws = self.window_size
+        nh = h // ws
+        nw = w // ws
 
-         # part1: Window-MHSA
+        # part1: Window-MHSA
         shortcut = x
-        x = self.norm1(x)  
+        x = self.norm1(x)
         x = x.reshape(b, h, w, c)
-        x_windows = rearrange(x, 'b (nh ws1) (nw ws2) c -> (b nh nw) (ws1 ws2) c', nh=nh, ws1=self.window_size, nw=nw, ws2=self.window_size)
+        x_windows = rearrange(x, 'b (nh ws1) (nw ws2) c -> (b nh nw) (ws1 ws2) c', nh=nh, ws1=ws, nw=nw, ws2=ws)
         if self.share == 'N':
             attn_windows, attn = self.win_mhsa(x_windows)
-        elif self.share == 'F': 
+        elif self.share == 'F':
             attn_windows = self.win_mhsa(x_windows, attn=attn)
-        attn_x = rearrange(attn_windows, '(b nh nw) (ws1 ws2) c -> b (nh ws1) (nw ws2) c', nh=nh, ws1=self.window_size, nw=nw, ws2=self.window_size)
-        x_win = attn_x.view(b, n, c) + shortcut 
+        attn_x = rearrange(attn_windows, '(b nh nw) (ws1 ws2) c -> b (nh ws1) (nw ws2) c',
+                           nh=nh, ws1=ws, nw=nw, ws2=ws)
+        x_win = attn_x.view(b, n, c) + shortcut
         x_win = self.mlp1(self.norm2(x_win), x_size) + x_win
         x = shortcut * self.scale1 + x_win
-        
+
         if has_nan_or_inf(x):
             raise ValueError("Input contains NaN or Inf.")
-            
+
         # part2: Linear Attention
         shortcut = x
         if self.share == 'N':
             x, share_qk = self.l_attn(x, x_size=x_size)
-        elif self.share == 'F': 
+        elif self.share == 'F':
             x = self.l_attn(x, share_qk=share_qk, x_size=x_size)
         x = self.norm3(x)
         x = shortcut + x
@@ -957,19 +993,41 @@ class HybridBlock(nn.Module):
 
         if has_nan_or_inf(x):
             raise ValueError("Input contains NaN or Inf.")
-        
+
         if self.share == 'N':
             return x, attn, share_qk
         else:
             return x
 
     def extra_repr(self) -> str:
-        return f"dim={self.dim}, input_resolution={self.input_resolution}, mhsa_num_heads={self.mhsa_num_heads}, dfl_num_heads= {self.dfl_num_heads} " \
-               f"mlp_ratio={self.mlp_ratio}"
-    
+        return f"dim={self.dim}, input_resolution={self.input_resolution}, mhsa_num_heads={self.mhsa_num_heads}, " \
+               f"dfl_num_heads= {self.dfl_num_heads} mlp_ratio={self.mlp_ratio}"
 
-# ---------------- Block ----------------
+
 class BasicLayer(nn.Module):
+    """Body of one residual group of UCAN.
+
+    High performance block (SGFN + large-window attention) -> MBConv -> HybridBlocks
+    -> convolutional blocks (SGFN + LKSA on the first 16 channels).
+
+    Args:
+        dim (int): Number of input channels.
+        input_resolution (tuple[int]): Input resolution.
+        drop_path (float | list[float]): Stochastic depth rate of the HybridBlocks. Default: 0.0
+        large_window_size (int): Window size of the high performance block. Default: 32
+        window_size (int): Window size of the HybridBlocks. Default: 16
+        mlp_ratio (float): Ratio of mlp hidden dim to embedding dim. Default: 2.
+        depth (int): Number of HybridBlocks. Default: 4
+        norm_layer (nn.Module): Normalization layer. Default: nn.LayerNorm
+        use_checkpoint (bool): Whether to use checkpointing to save memory. Default: True
+        mhsa_num_heads (int): Number of heads in multi-head self-attention. Default: 2
+        dfl_num_heads (int): Number of heads in the linear attention. Default: 1
+        conv_depth (int): Number of convolutional blocks. Default: 5
+        share (str): 'N' computes attention maps, 'F' reuses the maps of the previous group.
+    """
+
+    lk_channels = 16  # channels that go through the large kernel attention
+
     def __init__(self,
                  dim,
                  input_resolution,
@@ -977,111 +1035,103 @@ class BasicLayer(nn.Module):
                  large_window_size=32,
                  window_size=16,
                  mlp_ratio=2.,
-                 patch_size=1,
                  depth=4,
                  norm_layer=nn.LayerNorm,
-                 downsample=None,
                  use_checkpoint=True,
-                 mhsa_num_heads = 2,
-                 dfl_num_heads = 1,
-                 conv_depth= 5,
-                 share = 'N'):
+                 mhsa_num_heads=2,
+                 dfl_num_heads=1,
+                 conv_depth=5,
+                 share='N'):
         super().__init__()
         self.dim = dim
         self.input_resolution = input_resolution
-        self.mlp_ratio=mlp_ratio
+        self.mlp_ratio = mlp_ratio
         self.use_checkpoint = use_checkpoint
         self.depth = depth
         self.share = share
         self.conv_depth = conv_depth
         self.large_window_size = large_window_size
 
-        # High performace block
+        # High performance block
         self.norm1 = norm_layer(dim)
         self.norm2 = norm_layer(dim)
         self.sgfn1 = SGFN(in_features=dim, hidden_features=int(dim * mlp_ratio), act_layer=nn.GELU)
         self.attn1 = WindowsAttention(
-                self.dim,
-                window_size=to_2tuple(large_window_size),
-                num_heads=mhsa_num_heads,
-                qkv_bias=False,
-                flash=True
-            )
+            dim,
+            window_size=to_2tuple(large_window_size),
+            num_heads=mhsa_num_heads,
+            qkv_bias=False,
+            flash=True)
 
         self.blocks = nn.ModuleList([
             HybridBlock(
                 dim=dim,
-                input_resolution=self.input_resolution,
+                input_resolution=input_resolution,
                 mhsa_num_heads=mhsa_num_heads,
                 dfl_num_heads=dfl_num_heads,
                 window_size=window_size,
-                shift_size = 0 if (i % 2 == 0) else window_size // 2,
+                shift_size=0 if (i % 2 == 0) else window_size // 2,
                 mlp_ratio=mlp_ratio,
                 drop_path=drop_path[i] if isinstance(drop_path, list) else drop_path,
                 share=share)
             for i in range(depth)])
-        
-        self.mbconv = MBConv(dim,dim)
+        self.mbconv = MBConv(dim, dim)
+
+        # Convolutional blocks
         self.blocks_2 = nn.ModuleList([
-            LKSA(dim=16, k=23)
-            for i in range(self.conv_depth)])        
+            LKSA(dim=self.lk_channels, k=23)
+            for _ in range(conv_depth)])
         self.block_conv = nn.ModuleList([
             SGFN(in_features=dim, hidden_features=int(dim * mlp_ratio))
-            for i in range(self.conv_depth)])
+            for _ in range(conv_depth)])
         self.block_merge = nn.ModuleList([
             nn.Conv2d(dim, dim, 1, padding=0, groups=dim)
-            for i in range(self.conv_depth)])
+            for _ in range(conv_depth)])
 
         self.norm_out = norm_layer(dim)
-        # patch merging layer
-        if downsample is not None:
-            self.downsample = downsample(input_resolution, dim=dim, norm_layer=norm_layer)
-        else:
-            self.downsample = None
-    
 
     def check_image_size(self, x, win_size):
-        x = x.permute(0,3,1,2).contiguous()
+        x = x.permute(0, 3, 1, 2).contiguous()
         _, _, h, w = x.size()
         mod_pad_h = (win_size[0] - h % win_size[0]) % win_size[0]
         mod_pad_w = (win_size[1] - w % win_size[1]) % win_size[1]
 
         if mod_pad_h >= h or mod_pad_w >= w:
-            pad_h, pad_w = h-1, w-1
+            pad_h, pad_w = h - 1, w - 1
             x = F.pad(x, (0, pad_w, 0, pad_h), 'reflect')
         else:
             pad_h, pad_w = 0, 0
-        
+
         mod_pad_h = mod_pad_h - pad_h
         mod_pad_w = mod_pad_w - pad_w
-        
+
         x = F.pad(x, (0, mod_pad_w, 0, mod_pad_h), 'reflect')
-        x = x.permute(0,2,3,1).contiguous()
+        x = x.permute(0, 2, 3, 1).contiguous()
         return x
-    
+
     def forward(self, x, x_size, layer_share_attn=None, layer_share_qk=None):
-        
         b, n, c = x.shape
         h, w = x_size
+        ws = self.large_window_size
 
-        # Local
+        # High performance block
         x = self.sgfn1(self.norm1(x), x_size)
         x = x.view(b, h, w, c)
-
-        # padding
         x = self.norm2(x)
 
-        x_win = self.check_image_size(x, (self.large_window_size, self.large_window_size))
-        _, h_pad, w_pad, _ = x_win.shape # shape after padding
+        x_win = self.check_image_size(x, (ws, ws))
+        _, h_pad, w_pad, _ = x_win.shape  # shape after padding
 
-        x_windows = rearrange(x_win, 'b (nh ws1) (nw ws2) c -> (b nh nw) (ws1 ws2) c', nh=h_pad // self.large_window_size, ws1=self.large_window_size, nw=w_pad // self.large_window_size, ws2=self.large_window_size)
+        x_windows = rearrange(x_win, 'b (nh ws1) (nw ws2) c -> (b nh nw) (ws1 ws2) c',
+                              nh=h_pad // ws, ws1=ws, nw=w_pad // ws, ws2=ws)
         x_windows, _ = self.attn1(x_windows)
-        x_windows = rearrange(x_windows, '(b nh nw) (ws1 ws2) c -> b (nh ws1) (nw ws2) c', nh=h_pad // self.large_window_size, ws1=self.large_window_size, nw=w_pad // self.large_window_size, ws2=self.large_window_size)
+        x_windows = rearrange(x_windows, '(b nh nw) (ws1 ws2) c -> b (nh ws1) (nw ws2) c',
+                              nh=h_pad // ws, ws1=ws, nw=w_pad // ws, ws2=ws)
 
         x_win = x_windows[:, :h, :w, :].contiguous()
         x = (x + x_win).view(b, -1, c)
 
-
+        # HybridBlocks
         new_layer_share_attn = []
         new_layer_share_qk = []
         x = self.mbconv(x, x_size)
@@ -1092,7 +1142,8 @@ class BasicLayer(nn.Module):
                     new_layer_share_attn.append(attn)
                     new_layer_share_qk.append(share_qk)
                 else:
-                    x = torch.utils.checkpoint.checkpoint(blk, x, x_size, attn=layer_share_attn[i], share_qk=layer_share_qk[i], use_reentrant=False)
+                    x = torch.utils.checkpoint.checkpoint(
+                        blk, x, x_size, attn=layer_share_attn[i], share_qk=layer_share_qk[i], use_reentrant=False)
             else:
                 if self.share == 'N':
                     x, attn, share_qk = blk(x, x_size)
@@ -1100,20 +1151,18 @@ class BasicLayer(nn.Module):
                     new_layer_share_qk.append(share_qk)
                 else:
                     x = blk(x, x_size, attn=layer_share_attn[i], share_qk=layer_share_qk[i])
-        
+
+        # Convolutional blocks
         for i, cvl in enumerate(self.blocks_2):
             shortcut = x
             x = self.block_conv[i](x, x_size)
             x = x.transpose(-1, -2).reshape(b, c, h, w)
-            x1, x_loc = x.split([16, self.dim-16], 1)
+            x1, x_loc = x.split([self.lk_channels, self.dim - self.lk_channels], 1)
             x1 = cvl(x1)
             x = self.block_merge[i](torch.cat((x1, x_loc), dim=1))
             x = x.reshape(b, c, n).permute(0, 2, 1) + shortcut
-        
-        x = self.norm_out(x)
 
-        if self.downsample is not None:
-            x = self.downsample(x)
+        x = self.norm_out(x)
 
         if self.share == 'N':
             return x, new_layer_share_attn, new_layer_share_qk
@@ -1122,7 +1171,7 @@ class BasicLayer(nn.Module):
 
     def extra_repr(self) -> str:
         return f'dim={self.dim}, input_resolution={self.input_resolution}, depth={self.depth}'
-    
+
 
 class ResidualGroup(nn.Module):
     """Residual Group (RG).
@@ -1131,16 +1180,16 @@ class ResidualGroup(nn.Module):
         dim (int): Number of input channels.
         input_resolution (tuple[int]): Input resolution.
         depth (int): Number of HybridBlocks per group.
+        window_size (int): Window size of the HybridBlocks. Default: 16
         mlp_ratio (float): Ratio of mlp hidden dim to embedding dim. Default: 2.
         conv_depth (int): Number of convolutional blocks (LKSA + SGFN) in BasicLayer. Default: 5.
-        drop_path (float | tuple[float], optional): Stochastic depth rate. Default: 0.0
+        drop_path (float | list[float], optional): Stochastic depth rate. Default: 0.0
         norm_layer (nn.Module, optional): Normalization layer. Default: nn.LayerNorm
-        downsample (nn.Module | None, optional): Downsample layer at the end of the layer. Default: None
         use_checkpoint (bool): Whether to use checkpointing to save memory. Default: False.
         img_size (int): Input image size.
         patch_size (int): Patch size.
         mhsa_num_heads (int): Number of attention heads in multi-head self-attention. Default: 2.
-        dfl_num_heads (int): Number of attention heads in deformable attention. Default: 1.
+        dfl_num_heads (int): Number of attention heads in the linear attention. Default: 1.
         resi_connection (str): The convolutional block before residual connection. '1conv'/'3conv'.
         share (str): Whether this group shares attention maps from a previous group. 'N' (no) or 'F' (full).
     """
@@ -1154,7 +1203,6 @@ class ResidualGroup(nn.Module):
                  conv_depth=5,
                  drop_path=0.,
                  norm_layer=nn.LayerNorm,
-                 downsample=None,
                  use_checkpoint=False,
                  img_size=60,
                  patch_size=None,
@@ -1165,7 +1213,7 @@ class ResidualGroup(nn.Module):
         super(ResidualGroup, self).__init__()
 
         self.dim = dim
-        self.input_resolution = input_resolution # [64, 64]
+        self.input_resolution = input_resolution
         self.share = share
 
         self.residual_group = BasicLayer(
@@ -1177,12 +1225,10 @@ class ResidualGroup(nn.Module):
             drop_path=drop_path,
             norm_layer=norm_layer,
             depth=depth,
-            downsample=downsample,
             use_checkpoint=use_checkpoint,
             mhsa_num_heads=mhsa_num_heads,
             dfl_num_heads=dfl_num_heads,
             share=share)
-            
 
         # build the last conv layer in each residual group
         if resi_connection == '1conv':
@@ -1201,28 +1247,24 @@ class ResidualGroup(nn.Module):
         self.patch_unembed = PatchUnEmbed(
             img_size=img_size, patch_size=patch_size, in_chans=0, embed_dim=dim, norm_layer=None)
 
-    def forward(self, x, x_size, layer_share_attn = None, layer_share_qk=None):
+    def forward(self, x, x_size, layer_share_attn=None, layer_share_qk=None):
         if self.share == 'N':
-            out, new_layer_attn_share, new_layer_qk_share  = self.residual_group(x, x_size)  
+            out, new_layer_attn_share, new_layer_qk_share = self.residual_group(x, x_size)
             out = self.patch_unembed(out, x_size)
-            return self.patch_embed(self.esa(self.conv(out)+ self.patch_unembed(x, x_size))), new_layer_attn_share, new_layer_qk_share
+            out = self.patch_embed(self.esa(self.conv(out) + self.patch_unembed(x, x_size)))
+            return out, new_layer_attn_share, new_layer_qk_share
         else:
             out = self.residual_group(x, x_size, layer_share_attn=layer_share_attn, layer_share_qk=layer_share_qk)
             out = self.patch_unembed(out, x_size)
             return self.patch_embed(self.esa(self.conv(out) + self.patch_unembed(x, x_size)))
 
-    def flops(self):
-        flops = 0
-        flops += self.residual_group.flops()
-        h, w = self.input_resolution
-        flops += h * w * self.dim * self.dim * 9
-        flops += self.patch_embed.flops()
-        flops += self.patch_unembed.flops()
-        return flops
-    
+
 @ARCH_REGISTRY.register()
 class UCAN(nn.Module):
     r""" UCAN: Unified Convolutional Attention Network for Expansive Receptive Fields in Lightweight Super-Resolution.
+
+    Four residual groups of four HybridBlocks. With the default ``share`` the groups work in pairs: the first one
+    of a pair computes the attention maps and the second one reuses them.
 
        Args:
            img_size (int | tuple(int)): Input image size. Default: 64
@@ -1235,7 +1277,7 @@ class UCAN(nn.Module):
            conv_depth (int): Number of convolutional blocks (LKSA + SGFN) per group. Default: 5
            share (list[str]): Sharing mode per residual group, each 'N' or 'F'. Default: ['N','F','N','F']
            mhsa_num_heads (int): Number of heads in multi-head self-attention. Default: 2
-           dfl_num_heads (int): Number of heads in deformable attention. Default: 1
+           dfl_num_heads (int): Number of heads in the linear attention. Default: 1
            norm_layer (nn.Module): Normalization layer. Default: nn.LayerNorm
            patch_norm (bool): If True, add normalization after patch embedding. Default: True
            use_checkpoint (bool): Whether to use checkpointing to save memory. Default: False
@@ -1244,6 +1286,10 @@ class UCAN(nn.Module):
            upsampler (str): Reconstruction module. 'pixelshuffle' / 'pixelshuffledirect' / None
            resi_connection (str): Convolutional block before residual connection. '1conv' / '3conv'
        """
+
+    num_groups = 4
+    depth = 4  # HybridBlocks per group
+
     def __init__(self,
                  img_size=64,
                  patch_size=1,
@@ -1284,7 +1330,7 @@ class UCAN(nn.Module):
         self.conv_first = nn.Conv2d(num_in_ch, embed_dim, 3, 1, 1)
 
         # ------------------------- 2, deep feature extraction ------------------------- #
-        self.num_layers = 4
+        self.num_layers = self.num_groups
         self.embed_dim = embed_dim
         self.patch_norm = patch_norm
         self.num_features = embed_dim
@@ -1310,11 +1356,12 @@ class UCAN(nn.Module):
 
         self.pos_drop = nn.Dropout(p=drop_rate)
 
-        # build Residual Groups (RG)
-        self.rg_1 = ResidualGroup(
+        # build Residual Groups (RG): rg_1 ... rg_4
+        for i in range(self.num_groups):
+            self.add_module(f'rg_{i + 1}', ResidualGroup(
                 dim=embed_dim,
                 input_resolution=(patches_resolution[0], patches_resolution[1]),
-                depth=4,
+                depth=self.depth,
                 window_size=window_size,
                 mlp_ratio=self.mlp_ratio,
                 conv_depth=conv_depth,
@@ -1322,64 +1369,12 @@ class UCAN(nn.Module):
                 dfl_num_heads=dfl_num_heads,
                 drop_path=0,
                 norm_layer=norm_layer,
-                downsample=None,
                 use_checkpoint=use_checkpoint,
                 img_size=img_size,
                 patch_size=patch_size,
                 resi_connection=resi_connection,
-                share=share[0])
-        self.rg_2 = ResidualGroup(
-                dim=embed_dim,
-                input_resolution=(patches_resolution[0], patches_resolution[1]),
-                depth=4,
-                window_size=window_size,
-                mlp_ratio=self.mlp_ratio,
-                conv_depth=conv_depth,
-                mhsa_num_heads=mhsa_num_heads,
-                dfl_num_heads=dfl_num_heads,
-                drop_path=0,
-                norm_layer=norm_layer,
-                downsample=None,
-                use_checkpoint=use_checkpoint,
-                img_size=img_size,
-                patch_size=patch_size,
-                resi_connection=resi_connection,
-                share=share[1])
-        self.rg_3 = ResidualGroup(
-                dim=embed_dim,
-                input_resolution=(patches_resolution[0], patches_resolution[1]),
-                depth=4,
-                window_size=window_size,
-                mlp_ratio=self.mlp_ratio,
-                conv_depth=conv_depth,
-                mhsa_num_heads=mhsa_num_heads,
-                dfl_num_heads=dfl_num_heads,
-                drop_path=0,
-                norm_layer=norm_layer,
-                downsample=None,
-                use_checkpoint=use_checkpoint,
-                img_size=img_size,
-                patch_size=patch_size,
-                resi_connection=resi_connection,
-                share=share[2])
-        self.rg_4 = ResidualGroup(
-                dim=embed_dim,
-                input_resolution=(patches_resolution[0], patches_resolution[1]),
-                depth=4,
-                window_size=window_size,
-                mlp_ratio=self.mlp_ratio,
-                conv_depth=conv_depth,
-                mhsa_num_heads=mhsa_num_heads,
-                dfl_num_heads=dfl_num_heads,
-                drop_path=0,
-                norm_layer=norm_layer,
-                downsample=None,
-                use_checkpoint=use_checkpoint,
-                img_size=img_size,
-                patch_size=patch_size,
-                resi_connection=resi_connection,
-                share=share[3])
-        
+                share=share[i]))
+
         self.norm = norm_layer(self.num_features)
 
         # build the last conv layer in the end of all residual groups
@@ -1417,17 +1412,16 @@ class UCAN(nn.Module):
             nn.init.constant_(m.bias, 0)
             nn.init.constant_(m.weight, 1.0)
 
-
-    def forward_features(self, x, params):
+    def forward_features(self, x):
         x_size = (x.shape[2], x.shape[3])
-        x = self.patch_embed(x) # N,L,C
+        x = self.patch_embed(x)  # N,L,C
 
         x = self.pos_drop(x)
 
         x, new_attn_map, new_qk_map = self.rg_1(x, x_size)
         x = self.rg_2(x, x_size, new_attn_map, new_qk_map)
         x, new_attn_map, new_qk_map = self.rg_3(x, x_size)
-        x = self.rg_4(x, x_size, new_attn_map, new_qk_map)          
+        x = self.rg_4(x, x_size, new_attn_map, new_qk_map)
 
         x = self.norm(x)  # b seq_len c
         x = self.patch_unembed(x, x_size)
@@ -1435,8 +1429,7 @@ class UCAN(nn.Module):
         return x
 
     def forward(self, x):
-        
-        # padding
+        # padding (mirror) to a multiple of the window size
         h_ori, w_ori = x.size()[-2], x.size()[-1]
         mod = self.window_size
         h_pad = ((h_ori + mod - 1) // mod) * mod - h_ori
@@ -1447,24 +1440,23 @@ class UCAN(nn.Module):
         self.mean = self.mean.type_as(x)
         x = (x - self.mean) * self.img_range
 
-        params = None
         if self.upsampler == 'pixelshuffle':
             # for classical SR
             x = self.conv_first(x)
-            x = self.conv_after_body(self.forward_features(x, params)) + x
+            x = self.conv_after_body(self.forward_features(x)) + x
             x = self.conv_before_upsample(x)
             x = self.conv_last(self.upsample(x))
 
         elif self.upsampler == 'pixelshuffledirect':
             # for lightweight SR
             x = self.conv_first(x)
-            x = self.conv_after_body(self.forward_features(x, params)) + x
+            x = self.conv_after_body(self.forward_features(x)) + x
             x = self.upsample(x)
 
         else:
             # for image denoising
             x_first = self.conv_first(x)
-            res = self.conv_after_body(self.forward_features(x_first, params)) + x_first
+            res = self.conv_after_body(self.forward_features(x_first)) + x_first
             x = x + self.conv_last(res)
 
         x = x / self.img_range + self.mean
@@ -1474,8 +1466,8 @@ class UCAN(nn.Module):
 
         return x
 
+
 if __name__ == '__main__':
-    upscale = 2
     model = UCAN(
         upscale=2,
         img_size=64,
