@@ -61,6 +61,13 @@ Training and testing sets can be downloaded as follows:
 
 ## 💡 Models
 
+| Model | Residual groups | HybridBlocks per group | Params (x2 / x3 / x4) | Architecture | Test configs |
+| :---- | :-------------: | :--------------------: | :-------------------: | :----------- | :----------- |
+| UCAN | 4 | 4 | 689K / 696K / 705K | [`ucan_arch.py`](basicsr/archs/ucan_arch.py) | `options/Test/test_UCAN_x{2,3,4}.yml` |
+| UCAN-L | 6 | 3 | 887K / 893K / 902K | [`ucan_l_arch.py`](basicsr/archs/ucan_l_arch.py) | `options/Test/test_UCAN_L_x{2,3,4}.yml` |
+
+In both models the residual groups work in pairs: the first group of a pair computes the attention maps and the second group reuses them. UCAN-L is built from the same blocks as UCAN.
+
 ## 🚀 Training
 
 ```bash
@@ -71,6 +78,8 @@ python basicsr/train.py -opt options/Train/train_UCAN_x2.yml
 
 Place pretrained weights under `experiments/pretrained_models/`, then run:
 
+**UCAN** (weights: `weight_final_x2.pth`, `weight_final_x3.pth`, `weight_final_x4.pth`)
+
 ```bash
 # x2
 python basicsr/test.py -opt options/Test/test_UCAN_x2.yml
@@ -79,6 +88,19 @@ python basicsr/test.py -opt options/Test/test_UCAN_x3.yml
 # x4
 python basicsr/test.py -opt options/Test/test_UCAN_x4.yml
 ```
+
+**UCAN-L** (weights: `UCAN_L_x2.pth`, `UCAN_L_x3.pth`, `UCAN_L_x4.pth`)
+
+```bash
+# x2
+python basicsr/test.py -opt options/Test/test_UCAN_L_x2.yml
+# x3
+python basicsr/test.py -opt options/Test/test_UCAN_L_x3.yml
+# x4
+python basicsr/test.py -opt options/Test/test_UCAN_L_x4.yml
+```
+
+The UCAN configs test each image in overlapping tiles (`model_type: UCANModel`). The UCAN-L configs test the whole image at once (`model_type: SRModel`), which needs about 8 GB of GPU memory for the largest x2 benchmark image.
 
 Results are saved to `results/`.
 
