@@ -1,0 +1,129 @@
+# Training recipe of the paper (Section 4.2): x2 is trained from scratch for 800K iterations.
+# Values the paper does not give are marked "not in the paper".
+
+# general settings
+name: UCAN_x2
+model_type: UCANModel
+scale: 2
+num_gpu: 2  # the paper trains on 2 RTX 3090
+manual_seed: 2510
+
+# dataset and data loader settings
+datasets:
+  train:
+    name: DIV2K
+    type: PairedImageDataset
+    dataroot_gt: datasets/SR/DIV2K/DIV2K_train_HR
+    dataroot_lq: datasets/SR/DIV2K/DIV2K_train_LR_bicubic/X2
+    filename_tmpl: '{}x2'
+    io_backend:
+      type: disk
+
+    gt_size: 128  # 64x64 input patches
+    use_hflip: true
+    use_rot: true
+
+    # data loader
+    use_shuffle: true
+    num_worker_per_gpu: 8
+    batch_size_per_gpu: 8  # batch size 16 in total
+    dataset_enlarge_ratio: 1
+    prefetch_mode: ~
+
+  val:
+    name: Set5
+    type: PairedImageDataset
+    dataroot_gt: datasets/SR/Set5/HR
+    dataroot_lq: datasets/SR/Set5/LR_bicubic/X2
+    filename_tmpl: '{}x2'
+    io_backend:
+      type: disk
+
+# network structure
+network_g:
+  type: UCAN
+  upscale: 2
+  in_chans: 3
+  img_size: 64
+  img_range: 1.
+  window_size: 16
+  conv_depth: 5
+  share: ['N', 'F', 'N', 'F']
+  embed_dim: 48
+  mlp_ratio: 1
+  mhsa_num_heads: 2
+  dfl_num_heads: 1
+  use_checkpoint: False
+  upsampler: 'pixelshuffledirect'
+  resi_connection: '1conv'
+
+# path
+path:
+  pretrain_network_g: ~
+  strict_load_g: true
+  resume_state: ~
+
+# training settings
+train:
+  ema_decay: 0.999  # not in the paper
+
+  optim_g:
+    type: Adam
+    lr: !!float 5e-4
+    weight_decay: 0
+    betas: [0.9, 0.99]
+
+  scheduler:
+    type: MultiStepLR
+    milestones: [300000, 500000, 650000, 700000, 750000]
+    gamma: 0.5
+
+  total_iter: 800000
+  warmup_iter: -1  # no warm up
+
+  # losses: L1 + LDL + wavelet. The paper does not give the weights; these are the defaults of the code.
+  pixel_opt:
+    type: L1Loss
+    loss_weight: 1.0
+    reduction: mean
+  ldl_opt:
+    type: LDLLoss
+    criterion: l1
+    loss_weight: 1.0
+    ksize: 7
+  swt_opt:
+    type: SWTLoss
+    loss_weight_ll: 0.01
+    loss_weight_lh: 0.01
+    loss_weight_hl: 0.01
+    loss_weight_hh: 0.01
+    reduction: mean
+
+# validation settings
+val:
+  val_freq: !!float 5e3
+  save_img: false
+
+  metrics:
+    psnr:
+      type: calculate_psnr
+      crop_border: 2
+      test_y_channel: true
+    ssim:
+      type: calculate_ssim
+      crop_border: 2
+      test_y_channel: true
+
+# logging settings
+logger:
+  print_freq: 100
+  save_checkpoint_freq: !!float 5e3
+  use_tb_logger: true
+  wandb:
+    project: ~
+    resume_id: ~
+
+# dist training settings
+dist_params:
+  backend: nccl
+  port: 29500

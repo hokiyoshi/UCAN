@@ -95,9 +95,24 @@ Results of both models on all benchmarks (PSNR/SSIM):
 
 ## 🚀 Training
 
+Download [DIV2K](https://data.vision.ee.ethz.ch/cvl/DIV2K/) and unzip `DIV2K_train_HR.zip` and `DIV2K_train_LR_bicubic_X2.zip` (`X3`, `X4`) into `datasets/SR/DIV2K/`. The x2 model is trained from scratch. The x3 and x4 models are fine-tuned from the x2 model, which they load from `experiments/pretrained_models/` (`weight_final_x2.pth` for UCAN, `UCAN_L_x2.pth` for UCAN-L).
+
 ```bash
-python basicsr/train.py -opt options/Train/train_UCAN_x2.yml
+# UCAN, 2 GPUs, batch size 8 per GPU
+torchrun --nproc_per_node=2 --master_port=4321 basicsr/train.py -opt options/Train/train_UCAN_x2.yml --launcher pytorch
+torchrun --nproc_per_node=2 --master_port=4321 basicsr/train.py -opt options/Train/train_UCAN_x3.yml --launcher pytorch
+torchrun --nproc_per_node=2 --master_port=4321 basicsr/train.py -opt options/Train/train_UCAN_x4.yml --launcher pytorch
+
+# UCAN-L, 2 GPUs, batch size 8 per GPU
+torchrun --nproc_per_node=2 --master_port=4321 basicsr/train.py -opt options/Train/train_UCAN_L_x2.yml --launcher pytorch
+torchrun --nproc_per_node=2 --master_port=4321 basicsr/train.py -opt options/Train/train_UCAN_L_x3.yml --launcher pytorch
+torchrun --nproc_per_node=2 --master_port=4321 basicsr/train.py -opt options/Train/train_UCAN_L_x4.yml --launcher pytorch
+
+# one GPU, batch size 16
+python basicsr/train.py -opt options/Train/train_UCAN_x2.yml --force_yml num_gpu=1 datasets:train:batch_size_per_gpu=16
 ```
+
+The configs follow the training settings of the paper: 800K iterations for x2 and 400K for x3 and x4, Adam with a learning rate of 5e-4 halved at fixed milestones, batch size 16, 64x64 input patches, and L1, LDL and wavelet losses. Logs and checkpoints are written to `experiments/`.
 
 ## 🧪 Testing
 
