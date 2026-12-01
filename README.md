@@ -82,17 +82,6 @@ MACs are computed for an output size of 1280x720.
 
 UCAN has four residual groups of four HybridBlocks ([`ucan_arch.py`](basicsr/archs/ucan_arch.py)). UCAN-L has six groups of three and is built from the same blocks ([`ucan_l_arch.py`](basicsr/archs/ucan_l_arch.py)). In both, the groups work in pairs: the first group of a pair computes the attention maps and the second reuses them.
 
-Results of both models on all benchmarks (PSNR/SSIM):
-
-| Method | Scale | #Param. (K) | MACs (G) | Set5 | Set14 | BSDS100 | Urban100 | Manga109 |
-| :----- | :---: | :---------: | :------: | :--: | :---: | :-----: | :------: | :------: |
-| UCAN | x2 | 689 | 146.3 | 38.34/0.9618 | 34.27/0.9242 | 32.39/0.9025 | 33.22/0.9379 | 39.54/0.9790 |
-| UCAN | x3 | 696 | 64.6 | 34.83/0.9308 | 30.72/0.8493 | 29.32/0.8121 | 29.15/0.8712 | 34.62/0.9508 |
-| UCAN | x4 | 705 | 38.1 | 32.65/0.9010 | 28.95/0.7899 | 27.79/0.7454 | 26.89/0.8097 | 31.50/0.9200 |
-| UCAN-L | x2 | 886 | 182.4 | 38.37/0.9619 | 34.19/0.9224 | 32.44/0.9031 | 33.39/0.9393 | 39.66/0.9789 |
-| UCAN-L | x3 | 893 | 81.3 | 34.81/0.9311 | 30.75/0.8500 | 29.34/0.8127 | 29.29/0.8738 | 34.79/0.9516 |
-| UCAN-L | x4 | 902 | 48.4 | 32.68/0.9015 | 28.99/0.7917 | 27.80/0.7459 | 27.06/0.8134 | 31.63/0.9212 |
-
 ## 🚀 Training
 
 Download [DIV2K](https://data.vision.ee.ethz.ch/cvl/DIV2K/) and unzip `DIV2K_train_HR.zip` and `DIV2K_train_LR_bicubic_X2.zip` (`X3`, `X4`) into `datasets/SR/DIV2K/`. The x2 model is trained from scratch. The x3 and x4 models are fine-tuned from the x2 model, which they load from `experiments/pretrained_models/` (`weight_final_x2.pth` for UCAN, `UCAN_L_x2.pth` for UCAN-L).
@@ -161,17 +150,7 @@ Comparison with other lightweight SR Transformers at x4:
   <img width="720" src="figs/runtime_memory_x4.png">
 </p>
 
-Runtime and peak GPU memory at x4 for one 1280x720 output image on an NVIDIA RTX 3090. The number under each name is the PSNR on Manga109. Arrows show the change from plain PyTorch (`fast: false`) to `fast: triton`. SwinIR-light, HiT-SRF and ATD-light were run from their official code in plain PyTorch on the same GPU. PSNR values are those reported in the papers.
-
-| Model | Time (ms) | Memory (MB) | PSNR on Manga109 (dB) |
-| :---- | :-------: | :---------: | :-------------------: |
-| SwinIR-light | 137 | 362 | 30.92 |
-| HiT-SRF | 144 | 1343 | 31.26 |
-| ATD-light | 208 | 660 | 31.48 |
-| UCAN | 172 | 1848 | 31.50 |
-| UCAN, `fast: triton` | 79 | 777 | 31.50 |
-| UCAN-L | 218 | 1678 | 31.63 |
-| UCAN-L, `fast: triton` | 105 | 664 | 31.63 |
+Runtime and peak GPU memory at x4 for one 1280x720 output image on an NVIDIA RTX 3090. The number under each name is the PSNR on Manga109, as reported in the papers. Arrows show the change from plain PyTorch (`fast: false`) to `fast: triton`. SwinIR-light (137 ms, 362 MB), HiT-SRF (144 ms, 1343 MB) and ATD-light (208 ms, 660 MB) were run from their official code in plain PyTorch on the same GPU.
 
 ## 📚 Results
 
