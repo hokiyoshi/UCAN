@@ -1,0 +1,789 @@
+2026-12-01 07:57:58,366 INFO: 
+                ____                _       _____  ____
+               / __ ) ____ _ _____ (_)_____/ ___/ / __ \
+              / __  |/ __ `// ___// // ___/\__ \ / /_/ /
+             / /_/ // /_/ /(__  )/ // /__ ___/ // _, _/
+            /_____/ \__,_//____//_/ \___//____//_/ |_|
+     ______                   __   __                 __      __
+    / ____/____   ____   ____/ /  / /   __  __ _____ / /__   / /
+   / / __ / __ \ / __ \ / __  /  / /   / / / // ___// //_/  / /
+  / /_/ // /_/ // /_/ // /_/ /  / /___/ /_/ // /__ / /<    /_/
+  \____/ \____/ \____/ \____/  /_____/\____/ \___//_/|_|  (_)
+    
+Version Information: 
+	BasicSR: 1.0.0
+	PyTorch: 2.14.1+cu130
+	TorchVision: 0.29.1+cu130
+2026-12-01 07:57:58,366 INFO: 
+  name: UCAN_x2
+  model_type: UCANModel
+  scale: 2
+  num_gpu: 2
+  manual_seed: 2510
+  datasets:[
+    train:[
+      name: DIV2K
+      type: PairedImageDataset
+      dataroot_gt: datasets/SR/DIV2K/DIV2K_train_HR
+      dataroot_lq: datasets/SR/DIV2K/DIV2K_train_LR_bicubic/X2
+      filename_tmpl: {}x2
+      io_backend:[
+        type: disk
+      ]
+      gt_size: 128
+      use_hflip: True
+      use_rot: True
+      use_shuffle: True
+      num_worker_per_gpu: 8
+      batch_size_per_gpu: 8
+      dataset_enlarge_ratio: 100
+      prefetch_mode: None
+      phase: train
+      scale: 2
+    ]
+    val:[
+      name: Set5
+      type: PairedImageDataset
+      dataroot_gt: datasets/SR/Set5/HR
+      dataroot_lq: datasets/SR/Set5/LR_bicubic/X2
+      filename_tmpl: {}x2
+      io_backend:[
+        type: disk
+      ]
+      phase: val
+      scale: 2
+    ]
+  ]
+  network_g:[
+    type: UCAN
+    upscale: 2
+    in_chans: 3
+    img_size: 64
+    img_range: 1.0
+    window_size: 16
+    conv_depth: 5
+    share: ['N', 'F', 'N', 'F']
+    embed_dim: 48
+    mlp_ratio: 1
+    mhsa_num_heads: 2
+    dfl_num_heads: 1
+    use_checkpoint: False
+    upsampler: pixelshuffledirect
+    resi_connection: 1conv
+  ]
+  path:[
+    pretrain_network_g: None
+    strict_load_g: True
+    resume_state: None
+    experiments_root: UCAN/experiments/UCAN_x2
+    models: UCAN/experiments/UCAN_x2/models
+    training_states: UCAN/experiments/UCAN_x2/training_states
+    log: UCAN/experiments/UCAN_x2
+    visualization: UCAN/experiments/UCAN_x2/visualization
+  ]
+  train:[
+    ema_decay: 0.999
+    optim_g:[
+      type: Adam
+      lr: 0.0005
+      weight_decay: 0
+      betas: [0.9, 0.99]
+    ]
+    scheduler:[
+      type: MultiStepLR
+      milestones: [300000, 500000, 650000, 700000, 750000]
+      gamma: 0.5
+    ]
+    total_iter: 600
+    warmup_iter: -1
+    pixel_opt:[
+      type: L1Loss
+      loss_weight: 1.0
+      reduction: mean
+    ]
+    ldl_opt:[
+      type: LDLLoss
+      criterion: l1
+      loss_weight: 1.0
+      ksize: 7
+    ]
+    swt_opt:[
+      type: SWTLoss
+      loss_weight_ll: 0.01
+      loss_weight_lh: 0.01
+      loss_weight_hl: 0.01
+      loss_weight_hh: 0.01
+      reduction: mean
+    ]
+  ]
+  val:[
+    val_freq: 300
+    save_img: False
+    metrics:[
+      psnr:[
+        type: calculate_psnr
+        crop_border: 2
+        test_y_channel: True
+      ]
+      ssim:[
+        type: calculate_ssim
+        crop_border: 2
+        test_y_channel: True
+      ]
+    ]
+  ]
+  logger:[
+    print_freq: 50
+    save_checkpoint_freq: 300
+    use_tb_logger: True
+    wandb:[
+      project: None
+      resume_id: None
+    ]
+  ]
+  dist_params:[
+    backend: nccl
+    port: 29500
+  ]
+  dist: True
+  rank: 0
+  world_size: 2
+  auto_resume: False
+  is_train: True
+  root_path: UCAN
+
+2026-12-01 07:57:58,765 INFO: Dataset [PairedImageDataset] - DIV2K is built.
+2026-12-01 07:57:58,765 INFO: Training statistics:
+	Number of train images: 800
+	Dataset enlarge ratio: 100
+	Batch size per gpu: 8
+	World size (gpu number): 2
+	Require iter number per epoch: 5000
+	Total epochs: 1; iters: 600.
+2026-12-01 07:57:58,766 INFO: Dataset [PairedImageDataset] - Set5 is built.
+2026-12-01 07:57:58,766 INFO: Number of val images/folders in Set5: 5
+2026-12-01 07:57:59,185 INFO: Network [UCAN] is created.
+2026-12-01 07:57:59,711 INFO: Network: DistributedDataParallel - UCAN, with parameters: 689,444
+2026-12-01 07:57:59,711 INFO: UCAN(
+  (conv_first): Conv2d(3, 48, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+  (patch_embed): PatchEmbed(
+    (norm): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+  )
+  (patch_unembed): PatchUnEmbed()
+  (pos_drop): Dropout(p=0.0, inplace=False)
+  (rg_1): ResidualGroup(
+    (residual_group): BasicLayer(
+      dim=48, input_resolution=(64, 64), depth=4
+      (norm1): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+      (norm2): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+      (sgfn1): SGFN(
+        (fc1): Linear(in_features=48, out_features=48, bias=True)
+        (act): GELU(approximate='none')
+        (sg): SpatialGate(
+          (norm): LayerNorm((24,), eps=1e-05, elementwise_affine=True, bias=True)
+          (conv): Conv2d(24, 24, kernel_size=(7, 7), stride=(1, 1), padding=(3, 3), groups=24)
+        )
+        (fc2): Linear(in_features=24, out_features=48, bias=True)
+        (drop): Dropout(p=0.0, inplace=False)
+      )
+      (attn1): WindowsAttention(
+        dim=48, window_size=(32, 32), num_heads=2, qkv_bias=False
+        (to_qkv): Linear(in_features=48, out_features=144, bias=False)
+        (attn_drop): Dropout(p=0.0, inplace=False)
+        (proj): Linear(in_features=48, out_features=48, bias=True)
+        (proj_drop): Dropout(p=0.0, inplace=False)
+        (relative_position_bias_table): Embedding(3969, 2)
+        (softmax): Softmax(dim=-1)
+      )
+      (blocks): ModuleList(
+        (0-3): 4 x HybridBlock(
+          dim=48, input_resolution=(64, 64), mhsa_num_heads=2, dfl_num_heads= 1 mlp_ratio=1
+          (norm1): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+          (norm2): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+          (norm3): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+          (norm4): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+          (win_mhsa): WindowsAttention(
+            dim=48, window_size=(16, 16), num_heads=2, qkv_bias=True
+            (to_qkv): Linear(in_features=48, out_features=144, bias=True)
+            (attn_drop): Dropout(p=0.0, inplace=False)
+            (proj): Linear(in_features=48, out_features=48, bias=True)
+            (proj_drop): Dropout(p=0.0, inplace=False)
+            (relative_position_bias_table): Embedding(961, 2)
+            (softmax): Softmax(dim=-1)
+          )
+          (l_attn): SDFL(
+            dim=48, input_resolution=(64, 64), num_heads=1
+            (attn_drop): Dropout(p=0.0, inplace=False)
+            (q): Linear(in_features=48, out_features=24, bias=True)
+            (k): Linear(in_features=48, out_features=24, bias=True)
+            (v): Linear(in_features=48, out_features=24, bias=True)
+            (ln_q): HedgehogFeatureMap(
+              (layer): Linear(in_features=24, out_features=24, bias=True)
+            )
+            (ln_k): HedgehogFeatureMap(
+              (layer): Linear(in_features=24, out_features=24, bias=True)
+            )
+            (lepe): Conv2d(24, 24, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1), groups=24)
+            (proj): Linear(in_features=48, out_features=48, bias=True)
+            (proj_drop): Dropout(p=0.0, inplace=False)
+            (pos_emb): FourierEmbedding()
+          )
+          (drop_path): Identity()
+          (mlp1): SGFN(
+            (fc1): Linear(in_features=48, out_features=48, bias=True)
+            (act): GELU(approximate='none')
+            (sg): SpatialGate(
+              (norm): LayerNorm((24,), eps=1e-05, elementwise_affine=True, bias=True)
+              (conv): Conv2d(24, 24, kernel_size=(7, 7), stride=(1, 1), padding=(3, 3), groups=24)
+            )
+            (fc2): Linear(in_features=24, out_features=48, bias=True)
+            (drop): Dropout(p=0.0, inplace=False)
+          )
+          (mlp2): SGFN(
+            (fc1): Linear(in_features=48, out_features=48, bias=True)
+            (act): GELU(approximate='none')
+            (sg): SpatialGate(
+              (norm): LayerNorm((24,), eps=1e-05, elementwise_affine=True, bias=True)
+              (conv): Conv2d(24, 24, kernel_size=(7, 7), stride=(1, 1), padding=(3, 3), groups=24)
+            )
+            (fc2): Linear(in_features=24, out_features=48, bias=True)
+            (drop): Dropout(p=0.0, inplace=False)
+          )
+        )
+      )
+      (mbconv): MBConv(
+        (net): Sequential(
+          (0): Conv2d(48, 48, kernel_size=(1, 1), stride=(1, 1))
+          (1): GELU(approximate='none')
+          (2): Conv2d(48, 48, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1), groups=48)
+          (3): GELU(approximate='none')
+          (4): ChannelAttention(
+            (attention): Sequential(
+              (0): AdaptiveAvgPool2d(output_size=1)
+              (1): Conv2d(48, 12, kernel_size=(1, 1), stride=(1, 1))
+              (2): ReLU(inplace=True)
+              (3): Conv2d(12, 48, kernel_size=(1, 1), stride=(1, 1))
+              (4): Sigmoid()
+            )
+          )
+          (5): Conv2d(48, 48, kernel_size=(1, 1), stride=(1, 1))
+        )
+      )
+      (blocks_2): ModuleList(
+        (0-4): 5 x LKSA(
+          (conv_h): Conv2d(16, 16, kernel_size=(1, 5), stride=(1, 1), padding=(0, 2), groups=16)
+          (conv_v): Conv2d(16, 16, kernel_size=(5, 1), stride=(1, 1), padding=(2, 0), groups=16)
+          (conv_dh): Conv2d(16, 16, kernel_size=(1, 5), stride=(1, 1), padding=(0, 4), dilation=(2, 2), groups=16)
+          (conv_dv): Conv2d(16, 16, kernel_size=(5, 1), stride=(1, 1), padding=(4, 0), dilation=(2, 2), groups=16)
+          (conv_big_h): Identity()
+          (conv_big_v): Identity()
+          (conv3): Sequential(
+            (0): Conv2d(16, 4, kernel_size=(1, 1), stride=(1, 1))
+            (1): GELU(approximate='none')
+            (2): Conv2d(4, 4, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+            (3): GELU(approximate='none')
+            (4): Conv2d(4, 16, kernel_size=(1, 1), stride=(1, 1))
+          )
+          (channel): Conv2d(16, 16, kernel_size=(1, 1), stride=(1, 1))
+        )
+      )
+      (block_conv): ModuleList(
+        (0-4): 5 x SGFN(
+          (fc1): Linear(in_features=48, out_features=48, bias=True)
+          (act): GELU(approximate='none')
+          (sg): SpatialGate(
+            (norm): LayerNorm((24,), eps=1e-05, elementwise_affine=True, bias=True)
+            (conv): Conv2d(24, 24, kernel_size=(7, 7), stride=(1, 1), padding=(3, 3), groups=24)
+          )
+          (fc2): Linear(in_features=24, out_features=48, bias=True)
+          (drop): Dropout(p=0.0, inplace=False)
+        )
+      )
+      (block_merge): ModuleList(
+        (0-4): 5 x Conv2d(48, 48, kernel_size=(1, 1), stride=(1, 1), groups=48)
+      )
+      (norm_out): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+    )
+    (conv): Conv2d(48, 48, kernel_size=(1, 1), stride=(1, 1))
+    (esa): ESA(
+      (conv1): Conv2d(48, 16, kernel_size=(1, 1), stride=(1, 1))
+      (conv_f): Conv2d(16, 16, kernel_size=(1, 1), stride=(1, 1))
+      (conv2): Conv2d(16, 16, kernel_size=(3, 3), stride=(2, 2))
+      (conv3): Conv2d(16, 16, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+      (conv4): Conv2d(16, 48, kernel_size=(1, 1), stride=(1, 1))
+      (sigmoid): Sigmoid()
+      (relu): ReLU(inplace=True)
+    )
+    (patch_embed): PatchEmbed()
+    (patch_unembed): PatchUnEmbed()
+  )
+  (rg_2): ResidualGroup(
+    (residual_group): BasicLayer(
+      dim=48, input_resolution=(64, 64), depth=4
+      (norm1): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+      (norm2): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+      (sgfn1): SGFN(
+        (fc1): Linear(in_features=48, out_features=48, bias=True)
+        (act): GELU(approximate='none')
+        (sg): SpatialGate(
+          (norm): LayerNorm((24,), eps=1e-05, elementwise_affine=True, bias=True)
+          (conv): Conv2d(24, 24, kernel_size=(7, 7), stride=(1, 1), padding=(3, 3), groups=24)
+        )
+        (fc2): Linear(in_features=24, out_features=48, bias=True)
+        (drop): Dropout(p=0.0, inplace=False)
+      )
+      (attn1): WindowsAttention(
+        dim=48, window_size=(32, 32), num_heads=2, qkv_bias=False
+        (to_qkv): Linear(in_features=48, out_features=144, bias=False)
+        (attn_drop): Dropout(p=0.0, inplace=False)
+        (proj): Linear(in_features=48, out_features=48, bias=True)
+        (proj_drop): Dropout(p=0.0, inplace=False)
+        (relative_position_bias_table): Embedding(3969, 2)
+        (softmax): Softmax(dim=-1)
+      )
+      (blocks): ModuleList(
+        (0-3): 4 x HybridBlock(
+          dim=48, input_resolution=(64, 64), mhsa_num_heads=2, dfl_num_heads= 1 mlp_ratio=1
+          (norm1): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+          (norm2): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+          (norm3): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+          (norm4): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+          (win_mhsa): SharedWindowsAttention(
+            dim=48, window_size=(16, 16), num_heads=2, qkv_bias=True
+            (v): Linear(in_features=48, out_features=48, bias=True)
+            (proj): Linear(in_features=48, out_features=48, bias=True)
+            (proj_drop): Dropout(p=0.0, inplace=False)
+          )
+          (l_attn): DFRL(
+            (attn_drop): Dropout(p=0.0, inplace=False)
+            (v): Linear(in_features=48, out_features=24, bias=True)
+            (ln_q): HedgehogFeatureMap(
+              (layer): Linear(in_features=24, out_features=24, bias=True)
+            )
+            (ln_k): HedgehogFeatureMap(
+              (layer): Linear(in_features=24, out_features=24, bias=True)
+            )
+            (lepe): Conv2d(24, 24, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1), groups=24)
+            (dwc): Conv2d(24, 24, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1), groups=24)
+            (proj): Linear(in_features=48, out_features=48, bias=True)
+            (proj_drop): Dropout(p=0.0, inplace=False)
+            (pos_emb): FourierEmbedding()
+          )
+          (drop_path): Identity()
+          (mlp1): SGFN(
+            (fc1): Linear(in_features=48, out_features=48, bias=True)
+            (act): GELU(approximate='none')
+            (sg): SpatialGate(
+              (norm): LayerNorm((24,), eps=1e-05, elementwise_affine=True, bias=True)
+              (conv): Conv2d(24, 24, kernel_size=(7, 7), stride=(1, 1), padding=(3, 3), groups=24)
+            )
+            (fc2): Linear(in_features=24, out_features=48, bias=True)
+            (drop): Dropout(p=0.0, inplace=False)
+          )
+          (mlp2): SGFN(
+            (fc1): Linear(in_features=48, out_features=48, bias=True)
+            (act): GELU(approximate='none')
+            (sg): SpatialGate(
+              (norm): LayerNorm((24,), eps=1e-05, elementwise_affine=True, bias=True)
+              (conv): Conv2d(24, 24, kernel_size=(7, 7), stride=(1, 1), padding=(3, 3), groups=24)
+            )
+            (fc2): Linear(in_features=24, out_features=48, bias=True)
+            (drop): Dropout(p=0.0, inplace=False)
+          )
+        )
+      )
+      (mbconv): MBConv(
+        (net): Sequential(
+          (0): Conv2d(48, 48, kernel_size=(1, 1), stride=(1, 1))
+          (1): GELU(approximate='none')
+          (2): Conv2d(48, 48, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1), groups=48)
+          (3): GELU(approximate='none')
+          (4): ChannelAttention(
+            (attention): Sequential(
+              (0): AdaptiveAvgPool2d(output_size=1)
+              (1): Conv2d(48, 12, kernel_size=(1, 1), stride=(1, 1))
+              (2): ReLU(inplace=True)
+              (3): Conv2d(12, 48, kernel_size=(1, 1), stride=(1, 1))
+              (4): Sigmoid()
+            )
+          )
+          (5): Conv2d(48, 48, kernel_size=(1, 1), stride=(1, 1))
+        )
+      )
+      (blocks_2): ModuleList(
+        (0-4): 5 x LKSA(
+          (conv_h): Conv2d(16, 16, kernel_size=(1, 5), stride=(1, 1), padding=(0, 2), groups=16)
+          (conv_v): Conv2d(16, 16, kernel_size=(5, 1), stride=(1, 1), padding=(2, 0), groups=16)
+          (conv_dh): Conv2d(16, 16, kernel_size=(1, 5), stride=(1, 1), padding=(0, 4), dilation=(2, 2), groups=16)
+          (conv_dv): Conv2d(16, 16, kernel_size=(5, 1), stride=(1, 1), padding=(4, 0), dilation=(2, 2), groups=16)
+          (conv_big_h): Identity()
+          (conv_big_v): Identity()
+          (conv3): Sequential(
+            (0): Conv2d(16, 4, kernel_size=(1, 1), stride=(1, 1))
+            (1): GELU(approximate='none')
+            (2): Conv2d(4, 4, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+            (3): GELU(approximate='none')
+            (4): Conv2d(4, 16, kernel_size=(1, 1), stride=(1, 1))
+          )
+          (channel): Conv2d(16, 16, kernel_size=(1, 1), stride=(1, 1))
+        )
+      )
+      (block_conv): ModuleList(
+        (0-4): 5 x SGFN(
+          (fc1): Linear(in_features=48, out_features=48, bias=True)
+          (act): GELU(approximate='none')
+          (sg): SpatialGate(
+            (norm): LayerNorm((24,), eps=1e-05, elementwise_affine=True, bias=True)
+            (conv): Conv2d(24, 24, kernel_size=(7, 7), stride=(1, 1), padding=(3, 3), groups=24)
+          )
+          (fc2): Linear(in_features=24, out_features=48, bias=True)
+          (drop): Dropout(p=0.0, inplace=False)
+        )
+      )
+      (block_merge): ModuleList(
+        (0-4): 5 x Conv2d(48, 48, kernel_size=(1, 1), stride=(1, 1), groups=48)
+      )
+      (norm_out): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+    )
+    (conv): Conv2d(48, 48, kernel_size=(1, 1), stride=(1, 1))
+    (esa): ESA(
+      (conv1): Conv2d(48, 16, kernel_size=(1, 1), stride=(1, 1))
+      (conv_f): Conv2d(16, 16, kernel_size=(1, 1), stride=(1, 1))
+      (conv2): Conv2d(16, 16, kernel_size=(3, 3), stride=(2, 2))
+      (conv3): Conv2d(16, 16, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+      (conv4): Conv2d(16, 48, kernel_size=(1, 1), stride=(1, 1))
+      (sigmoid): Sigmoid()
+      (relu): ReLU(inplace=True)
+    )
+    (patch_embed): PatchEmbed()
+    (patch_unembed): PatchUnEmbed()
+  )
+  (rg_3): ResidualGroup(
+    (residual_group): BasicLayer(
+      dim=48, input_resolution=(64, 64), depth=4
+      (norm1): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+      (norm2): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+      (sgfn1): SGFN(
+        (fc1): Linear(in_features=48, out_features=48, bias=True)
+        (act): GELU(approximate='none')
+        (sg): SpatialGate(
+          (norm): LayerNorm((24,), eps=1e-05, elementwise_affine=True, bias=True)
+          (conv): Conv2d(24, 24, kernel_size=(7, 7), stride=(1, 1), padding=(3, 3), groups=24)
+        )
+        (fc2): Linear(in_features=24, out_features=48, bias=True)
+        (drop): Dropout(p=0.0, inplace=False)
+      )
+      (attn1): WindowsAttention(
+        dim=48, window_size=(32, 32), num_heads=2, qkv_bias=False
+        (to_qkv): Linear(in_features=48, out_features=144, bias=False)
+        (attn_drop): Dropout(p=0.0, inplace=False)
+        (proj): Linear(in_features=48, out_features=48, bias=True)
+        (proj_drop): Dropout(p=0.0, inplace=False)
+        (relative_position_bias_table): Embedding(3969, 2)
+        (softmax): Softmax(dim=-1)
+      )
+      (blocks): ModuleList(
+        (0-3): 4 x HybridBlock(
+          dim=48, input_resolution=(64, 64), mhsa_num_heads=2, dfl_num_heads= 1 mlp_ratio=1
+          (norm1): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+          (norm2): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+          (norm3): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+          (norm4): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+          (win_mhsa): WindowsAttention(
+            dim=48, window_size=(16, 16), num_heads=2, qkv_bias=True
+            (to_qkv): Linear(in_features=48, out_features=144, bias=True)
+            (attn_drop): Dropout(p=0.0, inplace=False)
+            (proj): Linear(in_features=48, out_features=48, bias=True)
+            (proj_drop): Dropout(p=0.0, inplace=False)
+            (relative_position_bias_table): Embedding(961, 2)
+            (softmax): Softmax(dim=-1)
+          )
+          (l_attn): SDFL(
+            dim=48, input_resolution=(64, 64), num_heads=1
+            (attn_drop): Dropout(p=0.0, inplace=False)
+            (q): Linear(in_features=48, out_features=24, bias=True)
+            (k): Linear(in_features=48, out_features=24, bias=True)
+            (v): Linear(in_features=48, out_features=24, bias=True)
+            (ln_q): HedgehogFeatureMap(
+              (layer): Linear(in_features=24, out_features=24, bias=True)
+            )
+            (ln_k): HedgehogFeatureMap(
+              (layer): Linear(in_features=24, out_features=24, bias=True)
+            )
+            (lepe): Conv2d(24, 24, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1), groups=24)
+            (proj): Linear(in_features=48, out_features=48, bias=True)
+            (proj_drop): Dropout(p=0.0, inplace=False)
+            (pos_emb): FourierEmbedding()
+          )
+          (drop_path): Identity()
+          (mlp1): SGFN(
+            (fc1): Linear(in_features=48, out_features=48, bias=True)
+            (act): GELU(approximate='none')
+            (sg): SpatialGate(
+              (norm): LayerNorm((24,), eps=1e-05, elementwise_affine=True, bias=True)
+              (conv): Conv2d(24, 24, kernel_size=(7, 7), stride=(1, 1), padding=(3, 3), groups=24)
+            )
+            (fc2): Linear(in_features=24, out_features=48, bias=True)
+            (drop): Dropout(p=0.0, inplace=False)
+          )
+          (mlp2): SGFN(
+            (fc1): Linear(in_features=48, out_features=48, bias=True)
+            (act): GELU(approximate='none')
+            (sg): SpatialGate(
+              (norm): LayerNorm((24,), eps=1e-05, elementwise_affine=True, bias=True)
+              (conv): Conv2d(24, 24, kernel_size=(7, 7), stride=(1, 1), padding=(3, 3), groups=24)
+            )
+            (fc2): Linear(in_features=24, out_features=48, bias=True)
+            (drop): Dropout(p=0.0, inplace=False)
+          )
+        )
+      )
+      (mbconv): MBConv(
+        (net): Sequential(
+          (0): Conv2d(48, 48, kernel_size=(1, 1), stride=(1, 1))
+          (1): GELU(approximate='none')
+          (2): Conv2d(48, 48, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1), groups=48)
+          (3): GELU(approximate='none')
+          (4): ChannelAttention(
+            (attention): Sequential(
+              (0): AdaptiveAvgPool2d(output_size=1)
+              (1): Conv2d(48, 12, kernel_size=(1, 1), stride=(1, 1))
+              (2): ReLU(inplace=True)
+              (3): Conv2d(12, 48, kernel_size=(1, 1), stride=(1, 1))
+              (4): Sigmoid()
+            )
+          )
+          (5): Conv2d(48, 48, kernel_size=(1, 1), stride=(1, 1))
+        )
+      )
+      (blocks_2): ModuleList(
+        (0-4): 5 x LKSA(
+          (conv_h): Conv2d(16, 16, kernel_size=(1, 5), stride=(1, 1), padding=(0, 2), groups=16)
+          (conv_v): Conv2d(16, 16, kernel_size=(5, 1), stride=(1, 1), padding=(2, 0), groups=16)
+          (conv_dh): Conv2d(16, 16, kernel_size=(1, 5), stride=(1, 1), padding=(0, 4), dilation=(2, 2), groups=16)
+          (conv_dv): Conv2d(16, 16, kernel_size=(5, 1), stride=(1, 1), padding=(4, 0), dilation=(2, 2), groups=16)
+          (conv_big_h): Identity()
+          (conv_big_v): Identity()
+          (conv3): Sequential(
+            (0): Conv2d(16, 4, kernel_size=(1, 1), stride=(1, 1))
+            (1): GELU(approximate='none')
+            (2): Conv2d(4, 4, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+            (3): GELU(approximate='none')
+            (4): Conv2d(4, 16, kernel_size=(1, 1), stride=(1, 1))
+          )
+          (channel): Conv2d(16, 16, kernel_size=(1, 1), stride=(1, 1))
+        )
+      )
+      (block_conv): ModuleList(
+        (0-4): 5 x SGFN(
+          (fc1): Linear(in_features=48, out_features=48, bias=True)
+          (act): GELU(approximate='none')
+          (sg): SpatialGate(
+            (norm): LayerNorm((24,), eps=1e-05, elementwise_affine=True, bias=True)
+            (conv): Conv2d(24, 24, kernel_size=(7, 7), stride=(1, 1), padding=(3, 3), groups=24)
+          )
+          (fc2): Linear(in_features=24, out_features=48, bias=True)
+          (drop): Dropout(p=0.0, inplace=False)
+        )
+      )
+      (block_merge): ModuleList(
+        (0-4): 5 x Conv2d(48, 48, kernel_size=(1, 1), stride=(1, 1), groups=48)
+      )
+      (norm_out): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+    )
+    (conv): Conv2d(48, 48, kernel_size=(1, 1), stride=(1, 1))
+    (esa): ESA(
+      (conv1): Conv2d(48, 16, kernel_size=(1, 1), stride=(1, 1))
+      (conv_f): Conv2d(16, 16, kernel_size=(1, 1), stride=(1, 1))
+      (conv2): Conv2d(16, 16, kernel_size=(3, 3), stride=(2, 2))
+      (conv3): Conv2d(16, 16, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+      (conv4): Conv2d(16, 48, kernel_size=(1, 1), stride=(1, 1))
+      (sigmoid): Sigmoid()
+      (relu): ReLU(inplace=True)
+    )
+    (patch_embed): PatchEmbed()
+    (patch_unembed): PatchUnEmbed()
+  )
+  (rg_4): ResidualGroup(
+    (residual_group): BasicLayer(
+      dim=48, input_resolution=(64, 64), depth=4
+      (norm1): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+      (norm2): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+      (sgfn1): SGFN(
+        (fc1): Linear(in_features=48, out_features=48, bias=True)
+        (act): GELU(approximate='none')
+        (sg): SpatialGate(
+          (norm): LayerNorm((24,), eps=1e-05, elementwise_affine=True, bias=True)
+          (conv): Conv2d(24, 24, kernel_size=(7, 7), stride=(1, 1), padding=(3, 3), groups=24)
+        )
+        (fc2): Linear(in_features=24, out_features=48, bias=True)
+        (drop): Dropout(p=0.0, inplace=False)
+      )
+      (attn1): WindowsAttention(
+        dim=48, window_size=(32, 32), num_heads=2, qkv_bias=False
+        (to_qkv): Linear(in_features=48, out_features=144, bias=False)
+        (attn_drop): Dropout(p=0.0, inplace=False)
+        (proj): Linear(in_features=48, out_features=48, bias=True)
+        (proj_drop): Dropout(p=0.0, inplace=False)
+        (relative_position_bias_table): Embedding(3969, 2)
+        (softmax): Softmax(dim=-1)
+      )
+      (blocks): ModuleList(
+        (0-3): 4 x HybridBlock(
+          dim=48, input_resolution=(64, 64), mhsa_num_heads=2, dfl_num_heads= 1 mlp_ratio=1
+          (norm1): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+          (norm2): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+          (norm3): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+          (norm4): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+          (win_mhsa): SharedWindowsAttention(
+            dim=48, window_size=(16, 16), num_heads=2, qkv_bias=True
+            (v): Linear(in_features=48, out_features=48, bias=True)
+            (proj): Linear(in_features=48, out_features=48, bias=True)
+            (proj_drop): Dropout(p=0.0, inplace=False)
+          )
+          (l_attn): DFRL(
+            (attn_drop): Dropout(p=0.0, inplace=False)
+            (v): Linear(in_features=48, out_features=24, bias=True)
+            (ln_q): HedgehogFeatureMap(
+              (layer): Linear(in_features=24, out_features=24, bias=True)
+            )
+            (ln_k): HedgehogFeatureMap(
+              (layer): Linear(in_features=24, out_features=24, bias=True)
+            )
+            (lepe): Conv2d(24, 24, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1), groups=24)
+            (dwc): Conv2d(24, 24, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1), groups=24)
+            (proj): Linear(in_features=48, out_features=48, bias=True)
+            (proj_drop): Dropout(p=0.0, inplace=False)
+            (pos_emb): FourierEmbedding()
+          )
+          (drop_path): Identity()
+          (mlp1): SGFN(
+            (fc1): Linear(in_features=48, out_features=48, bias=True)
+            (act): GELU(approximate='none')
+            (sg): SpatialGate(
+              (norm): LayerNorm((24,), eps=1e-05, elementwise_affine=True, bias=True)
+              (conv): Conv2d(24, 24, kernel_size=(7, 7), stride=(1, 1), padding=(3, 3), groups=24)
+            )
+            (fc2): Linear(in_features=24, out_features=48, bias=True)
+            (drop): Dropout(p=0.0, inplace=False)
+          )
+          (mlp2): SGFN(
+            (fc1): Linear(in_features=48, out_features=48, bias=True)
+            (act): GELU(approximate='none')
+            (sg): SpatialGate(
+              (norm): LayerNorm((24,), eps=1e-05, elementwise_affine=True, bias=True)
+              (conv): Conv2d(24, 24, kernel_size=(7, 7), stride=(1, 1), padding=(3, 3), groups=24)
+            )
+            (fc2): Linear(in_features=24, out_features=48, bias=True)
+            (drop): Dropout(p=0.0, inplace=False)
+          )
+        )
+      )
+      (mbconv): MBConv(
+        (net): Sequential(
+          (0): Conv2d(48, 48, kernel_size=(1, 1), stride=(1, 1))
+          (1): GELU(approximate='none')
+          (2): Conv2d(48, 48, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1), groups=48)
+          (3): GELU(approximate='none')
+          (4): ChannelAttention(
+            (attention): Sequential(
+              (0): AdaptiveAvgPool2d(output_size=1)
+              (1): Conv2d(48, 12, kernel_size=(1, 1), stride=(1, 1))
+              (2): ReLU(inplace=True)
+              (3): Conv2d(12, 48, kernel_size=(1, 1), stride=(1, 1))
+              (4): Sigmoid()
+            )
+          )
+          (5): Conv2d(48, 48, kernel_size=(1, 1), stride=(1, 1))
+        )
+      )
+      (blocks_2): ModuleList(
+        (0-4): 5 x LKSA(
+          (conv_h): Conv2d(16, 16, kernel_size=(1, 5), stride=(1, 1), padding=(0, 2), groups=16)
+          (conv_v): Conv2d(16, 16, kernel_size=(5, 1), stride=(1, 1), padding=(2, 0), groups=16)
+          (conv_dh): Conv2d(16, 16, kernel_size=(1, 5), stride=(1, 1), padding=(0, 4), dilation=(2, 2), groups=16)
+          (conv_dv): Conv2d(16, 16, kernel_size=(5, 1), stride=(1, 1), padding=(4, 0), dilation=(2, 2), groups=16)
+          (conv_big_h): Identity()
+          (conv_big_v): Identity()
+          (conv3): Sequential(
+            (0): Conv2d(16, 4, kernel_size=(1, 1), stride=(1, 1))
+            (1): GELU(approximate='none')
+            (2): Conv2d(4, 4, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+            (3): GELU(approximate='none')
+            (4): Conv2d(4, 16, kernel_size=(1, 1), stride=(1, 1))
+          )
+          (channel): Conv2d(16, 16, kernel_size=(1, 1), stride=(1, 1))
+        )
+      )
+      (block_conv): ModuleList(
+        (0-4): 5 x SGFN(
+          (fc1): Linear(in_features=48, out_features=48, bias=True)
+          (act): GELU(approximate='none')
+          (sg): SpatialGate(
+            (norm): LayerNorm((24,), eps=1e-05, elementwise_affine=True, bias=True)
+            (conv): Conv2d(24, 24, kernel_size=(7, 7), stride=(1, 1), padding=(3, 3), groups=24)
+          )
+          (fc2): Linear(in_features=24, out_features=48, bias=True)
+          (drop): Dropout(p=0.0, inplace=False)
+        )
+      )
+      (block_merge): ModuleList(
+        (0-4): 5 x Conv2d(48, 48, kernel_size=(1, 1), stride=(1, 1), groups=48)
+      )
+      (norm_out): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+    )
+    (conv): Conv2d(48, 48, kernel_size=(1, 1), stride=(1, 1))
+    (esa): ESA(
+      (conv1): Conv2d(48, 16, kernel_size=(1, 1), stride=(1, 1))
+      (conv_f): Conv2d(16, 16, kernel_size=(1, 1), stride=(1, 1))
+      (conv2): Conv2d(16, 16, kernel_size=(3, 3), stride=(2, 2))
+      (conv3): Conv2d(16, 16, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+      (conv4): Conv2d(16, 48, kernel_size=(1, 1), stride=(1, 1))
+      (sigmoid): Sigmoid()
+      (relu): ReLU(inplace=True)
+    )
+    (patch_embed): PatchEmbed()
+    (patch_unembed): PatchUnEmbed()
+  )
+  (norm): LayerNorm((48,), eps=1e-05, elementwise_affine=True, bias=True)
+  (conv_after_body): Conv2d(48, 48, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+  (upsample): UpsampleOneStep(
+    (0): Conv2d(48, 12, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+    (1): PixelShuffle(upscale_factor=2)
+  )
+)
+2026-12-01 07:57:59,714 INFO: Use Exponential Moving Average with decay: 0.999
+2026-12-01 07:57:59,882 INFO: Network [UCAN] is created.
+2026-12-01 07:57:59,973 INFO: Loss [L1Loss] is created.
+2026-12-01 07:57:59,973 INFO: Loss [SWTLoss] is created.
+2026-12-01 07:57:59,973 INFO: Loss [LDLLoss] is created.
+2026-12-01 07:57:59,977 INFO: Model [UCANModel] is created.
+2026-12-01 07:58:27,712 INFO: Start training from epoch: 0, iter: 0
+2026-12-01 08:00:15,846 INFO: [UCAN_..][epoch:  1, iter:      50, lr:(5.000e-04,)] [eta: 0:03:34, time (data): 2.163 (1.656)] l_pix: 7.8506e-02 l_swt: 2.2321e-01 l_g_ldl: 9.2107e-04 
+2026-12-01 08:00:35,995 INFO: [UCAN_..][epoch:  1, iter:     100, lr:(5.000e-04,)] [eta: 0:03:18, time (data): 1.283 (0.829)] l_pix: 6.5545e-02 l_swt: 2.3677e-01 l_g_ldl: 5.8979e-04 
+2026-12-01 08:00:55,797 INFO: [UCAN_..][epoch:  1, iter:     150, lr:(5.000e-04,)] [eta: 0:02:58, time (data): 0.987 (0.554)] l_pix: 5.6000e-02 l_swt: 1.9472e-01 l_g_ldl: 3.7355e-04 
+2026-12-01 08:01:15,659 INFO: [UCAN_..][epoch:  1, iter:     200, lr:(5.000e-04,)] [eta: 0:02:38, time (data): 0.840 (0.416)] l_pix: 4.4148e-02 l_swt: 1.5709e-01 l_g_ldl: 2.3504e-04 
+2026-12-01 08:01:35,176 INFO: [UCAN_..][epoch:  1, iter:     250, lr:(5.000e-04,)] [eta: 0:02:18, time (data): 0.390 (0.003)] l_pix: 3.0679e-02 l_swt: 1.1459e-01 l_g_ldl: 1.3049e-04 
+2026-12-01 08:01:54,937 INFO: [UCAN_..][epoch:  1, iter:     300, lr:(5.000e-04,)] [eta: 0:01:58, time (data): 0.393 (0.003)] l_pix: 4.8588e-02 l_swt: 2.2571e-01 l_g_ldl: 8.0244e-04 
+2026-12-01 08:01:54,938 INFO: Saving models and training states.
+2026-12-01 08:01:58,588 INFO: Validation Set5
+	 # psnr: 14.7314	Best: 14.7314 @ 300 iter
+	 # ssim: 0.2673	Best: 0.2673 @ 300 iter
+
+2026-12-01 08:02:18,363 INFO: [UCAN_..][epoch:  1, iter:     350, lr:(5.000e-04,)] [eta: 0:01:41, time (data): 0.394 (0.002)] l_pix: 2.8473e-02 l_swt: 1.1791e-01 l_g_ldl: 1.0215e-04 
+2026-12-01 08:02:37,826 INFO: [UCAN_..][epoch:  1, iter:     400, lr:(5.000e-04,)] [eta: 0:01:20, time (data): 0.393 (0.002)] l_pix: 3.0199e-02 l_swt: 1.3005e-01 l_g_ldl: 1.3739e-04 
+2026-12-01 08:02:57,288 INFO: [UCAN_..][epoch:  1, iter:     450, lr:(5.000e-04,)] [eta: 0:00:59, time (data): 0.388 (0.002)] l_pix: 3.3112e-02 l_swt: 1.5976e-01 l_g_ldl: 3.9123e-04 
+2026-12-01 08:03:16,799 INFO: [UCAN_..][epoch:  1, iter:     500, lr:(5.000e-04,)] [eta: 0:00:39, time (data): 0.389 (0.002)] l_pix: 2.6013e-02 l_swt: 1.2497e-01 l_g_ldl: 5.9620e-05 
+2026-12-01 08:03:36,280 INFO: [UCAN_..][epoch:  1, iter:     550, lr:(5.000e-04,)] [eta: 0:00:19, time (data): 0.389 (0.002)] l_pix: 3.0092e-02 l_swt: 1.3146e-01 l_g_ldl: 8.6429e-05 
+2026-12-01 08:03:55,931 INFO: [UCAN_..][epoch:  1, iter:     600, lr:(5.000e-04,)] [eta: 0:00:00, time (data): 0.390 (0.002)] l_pix: 1.7783e-02 l_swt: 7.4318e-02 l_g_ldl: 2.2147e-05 
+2026-12-01 08:03:55,932 INFO: Saving models and training states.
+2026-12-01 08:03:57,509 INFO: Validation Set5
+	 # psnr: 17.6625	Best: 17.6625 @ 600 iter
+	 # ssim: 0.5568	Best: 0.5568 @ 600 iter
+
+2026-12-01 08:04:28,703 INFO: End of training. Time consumed: 0:06:00
+2026-12-01 08:04:28,703 INFO: Save the latest model.
+2026-12-01 08:04:29,927 INFO: Validation Set5
+	 # psnr: 17.6625	Best: 17.6625 @ 601 iter
+	 # ssim: 0.5568	Best: 0.5568 @ 601 iter
+

@@ -112,7 +112,7 @@ torchrun --nproc_per_node=2 --master_port=4321 basicsr/train.py -opt options/Tra
 python basicsr/train.py -opt options/Train/train_UCAN_x2.yml --force_yml num_gpu=1 datasets:train:batch_size_per_gpu=16
 ```
 
-The configs follow the training settings of the paper: 800K iterations for x2 and 400K for x3 and x4, Adam with a learning rate of 5e-4 halved at fixed milestones, batch size 16, 64x64 input patches, and L1, LDL and wavelet losses. Logs and checkpoints are written to `experiments/`.
+The configs follow the training settings of the paper: 800K iterations for x2 and 400K for x3 and x4, Adam with a learning rate of 5e-4 halved at fixed milestones, batch size 16, 64x64 input patches, and L1, LDL and wavelet losses. Logs and checkpoints are written to `experiments/`. [`logs/train_UCAN_x2_sample.txt`](logs/train_UCAN_x2_sample.txt) is the log of a 600-iteration check run of the x2 config on two GPUs, as a sample of what training prints.
 
 ## 🧪 Testing
 

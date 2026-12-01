@@ -27,7 +27,7 @@ datasets:
     use_shuffle: true
     num_worker_per_gpu: 8
     batch_size_per_gpu: 8  # batch size 16 in total
-    dataset_enlarge_ratio: 1
+    dataset_enlarge_ratio: 100  # one epoch = 5,000 iterations, so the data workers restart rarely
     prefetch_mode: ~
 
   val:
