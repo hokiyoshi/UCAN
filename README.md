@@ -138,20 +138,40 @@ Both models have an optional faster inference path. It is off by default and is 
 | :----- | :----------- |
 | `false` | Default path. |
 | `true` | Skips the NaN/Inf checks, lets PyTorch use its fused kernel for the large-window attention and builds the position tables once per layer. No warm-up. |
-| `triton` | As `true`, and compiles the network with `torch.compile`, which generates [Triton](https://github.com/triton-lang/triton) kernels for the GPU. The compiler runs for the first two input sizes (about two minutes each), so this mode pays off when many images share a size. It falls back to `true` if Triton is not available. |
+| `triton` | As `true`, and compiles the network with `torch.compile`, which generates and autotunes [Triton](https://github.com/triton-lang/triton) kernels for the GPU. The compiler runs for the first two input sizes (about three to ten minutes each, longer for larger inputs), so this mode pays off when many images share a size. It falls back to `true` if Triton is not available. |
+
+The compiled kernels are cached on disk and can take several GB. Set `TORCHINDUCTOR_CACHE_DIR` and `TRITON_CACHE_DIR` to choose where they are stored.
 
 Time and peak GPU memory of one forward pass for a 1280x720 output, on an NVIDIA RTX 3090 with PyTorch 2.14 and Triton 3.8:
 
 | Model | `fast` | x2 time (ms) | x2 memory (MB) | x3 time (ms) | x3 memory (MB) | x4 time (ms) | x4 memory (MB) |
 | :---- | :----- | :----------: | :------------: | :----------: | :------------: | :----------: | :------------: |
-| UCAN | `false` | 658 | 6893 | 293 | 3217 | 171 | 1847 |
-| UCAN | `true` | 567 | 4991 | 250 | 2276 | 142 | 1405 |
-| UCAN | `triton` | 338 | 2992 | 159 | 1362 | 91 | 762 |
-| UCAN-L | `false` | 860 | 6423 | 380 | 3031 | 218 | 1678 |
-| UCAN-L | `true` | 718 | 4019 | 317 | 1868 | 179 | 1103 |
-| UCAN-L | `triton` | 485 | 2691 | 226 | 1240 | 121 | 661 |
+| UCAN | `false` | 659 | 6893 | 294 | 3173 | 172 | 1848 |
+| UCAN | `true` | 566 | 4991 | 251 | 2236 | 143 | 1406 |
+| UCAN | `triton` | 287 | 3010 | 141 | 1244 | 79 | 777 |
+| UCAN-L | `false` | 848 | 6423 | 381 | 2974 | 218 | 1678 |
+| UCAN-L | `true` | 716 | 4019 | 319 | 1812 | 177 | 1103 |
+| UCAN-L | `triton` | 407 | 2713 | 193 | 1249 | 105 | 664 |
 
-The fast modes keep the benchmark scores. For both models at x2, x3 and x4 on the five test sets, SSIM is the same to four decimals and PSNR differs from the default path by at most 0.0006 dB; two runs of the default path differ from each other by up to 0.0004 dB. Training always uses the default path.
+The fast modes keep the benchmark scores. For both models at x2, x3 and x4 on the five test sets, SSIM is the same to four decimals and PSNR differs from the default path by at most 0.0006 dB; two runs of the default path differ from each other by up to 0.0004 dB. The autotuned kernels of `triton` were checked on B100 at x2 and x4. Training always uses the default path.
+
+Comparison with other lightweight SR Transformers at x4:
+
+<p align="center">
+  <img width="720" src="figs/runtime_memory_x4.png">
+</p>
+
+Runtime and peak GPU memory at x4 for one 1280x720 output image on an NVIDIA RTX 3090. The number under each name is the PSNR on Manga109. Arrows show the change from plain PyTorch (`fast: false`) to `fast: triton`. SwinIR-light, HiT-SRF and ATD-light were run from their official code in plain PyTorch on the same GPU. PSNR values are those reported in the papers.
+
+| Model | Time (ms) | Memory (MB) | PSNR on Manga109 (dB) |
+| :---- | :-------: | :---------: | :-------------------: |
+| SwinIR-light | 137 | 362 | 30.92 |
+| HiT-SRF | 144 | 1343 | 31.26 |
+| ATD-light | 208 | 660 | 31.48 |
+| UCAN | 172 | 1848 | 31.50 |
+| UCAN, `fast: triton` | 79 | 777 | 31.50 |
+| UCAN-L | 218 | 1678 | 31.63 |
+| UCAN-L, `fast: triton` | 105 | 664 | 31.63 |
 
 ## 📚 Results
 
