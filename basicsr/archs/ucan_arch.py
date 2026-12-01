@@ -1325,8 +1325,9 @@ class FastInference:
     fast=True      Inference skips the NaN/Inf checks, lets PyTorch use its fused kernel for the large-window
                    attention and builds the position tables once per layer. Runs on every device PyTorch runs on
                    and needs no warm-up.
-    fast='triton'  As ``True``, and the network is compiled by ``torch.compile``, which generates Triton kernels
-                   for the GPU. The compiler runs for the first ``max_compiled_sizes`` input sizes (minutes each);
+    fast='triton'  As ``True``, and the network is compiled by ``torch.compile``, which generates and autotunes
+                   Triton kernels for the GPU. The compiler runs for the first ``max_compiled_sizes`` input sizes
+                   (several minutes each);
                    later sizes reuse those kernels where they fit and otherwise run as ``fast=True``. Where Triton
                    cannot be used the model says so once and continues as ``fast=True``.
 
@@ -1335,6 +1336,7 @@ class FastInference:
     """
 
     max_compiled_sizes = 2  # the second size makes torch.compile build kernels for variable sizes
+    compile_mode = 'max-autotune-no-cudagraphs'  # autotuned kernels: slower to compile, faster to run
 
     def set_fast(self, fast=True):
         if fast not in (False, True, 'triton'):
@@ -1356,8 +1358,8 @@ class FastInference:
         if self._compiled_forward is None:
             if triton_available(x.device):
                 logger.info('fast=triton: compiling the network with torch.compile. '
-                            'The first image of each new size takes a few minutes.')
-                self._compiled_forward = torch.compile(self._forward)
+                            'The first image of each new size takes several minutes.')
+                self._compiled_forward = torch.compile(self._forward, mode=self.compile_mode)
             else:
                 logger.warning(f'fast=triton: Triton is not available for device "{x.device}", '
                                'continuing with fast=True.')
